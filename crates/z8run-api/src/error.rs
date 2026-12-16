@@ -33,6 +33,13 @@ impl ApiError {
         }
     }
 
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: msg.into(),
+        }
+    }
+
     pub fn unauthorized(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
@@ -69,8 +76,13 @@ impl From<z8run_core::Z8Error> for ApiError {
 impl From<z8run_storage::StorageError> for ApiError {
     fn from(e: z8run_storage::StorageError) -> Self {
         match &e {
-            z8run_storage::StorageError::FlowNotFound(_) => Self::not_found(e.to_string()),
-            z8run_storage::StorageError::UserNotFound(_) => Self::not_found(e.to_string()),
+            z8run_storage::StorageError::FlowNotFound(_)
+            | z8run_storage::StorageError::UserNotFound(_)
+            | z8run_storage::StorageError::IntegrationBindingNotFound(_)
+            | z8run_storage::StorageError::IntegrationKeyNotFound(_) => {
+                Self::not_found(e.to_string())
+            }
+            z8run_storage::StorageError::Conflict(_) => Self::conflict(e.to_string()),
             _ => Self::internal(e.to_string()),
         }
     }

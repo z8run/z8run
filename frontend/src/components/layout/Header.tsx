@@ -1,5 +1,7 @@
 import { flowsApi } from "@/api/flows";
 import { useEngineStore } from "@/hooks/useEngineSocket";
+import { canEdit } from "@/lib/returnTo";
+import { useAuthStore } from "@/stores/authStore";
 import { useFlowStore } from "@/stores/flowStore";
 import { useReactFlow } from "@xyflow/react";
 import {
@@ -13,6 +15,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import { WorkspaceSelector } from "./WorkspaceSelector";
 
 export function Header() {
   const flowName = useFlowStore((s) => s.flowName);
@@ -31,6 +34,8 @@ export function Header() {
   const canStop = running || deployed;
   const wsConnected = useEngineStore((s) => s.connected);
   const reactFlow = useReactFlow();
+  // Viewers read only; the backend enforces this regardless.
+  const editable = canEdit(useAuthStore((s) => s.user?.workspace_role));
 
   const [editing, setEditing] = useState(false);
   const [editValue, setEditValue] = useState(flowName);
@@ -91,10 +96,11 @@ export function Header() {
               className="text-sm font-medium text-slate-200 cursor-pointer hover:text-white
                 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors"
               onDoubleClick={() => {
+                if (!editable) return;
                 setEditValue(flowName);
                 setEditing(true);
               }}
-              title="Double-click to rename"
+              title={editable ? "Double-click to rename" : undefined}
             >
               {flowName}
             </span>
@@ -103,6 +109,7 @@ export function Header() {
             <span className="text-[10px] text-amber-400 ml-1">(unsaved)</span>
           )}
         </div>
+        <WorkspaceSelector />
 
         {/* Connection status */}
         <div className="flex items-center gap-1.5 ml-4">
@@ -159,12 +166,12 @@ export function Header() {
         <button
           type="button"
           onClick={handleSave}
-          disabled={saving || !dirty}
+          disabled={!editable || saving || !dirty}
           className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition-colors ${
             dirty
               ? "text-white bg-blue-600 hover:bg-blue-700"
               : "text-slate-500 hover:bg-slate-700"
-          } ${saving ? "opacity-60 cursor-wait" : ""}`}
+          } ${saving ? "opacity-60 cursor-wait" : ""} disabled:opacity-50 disabled:cursor-not-allowed`}
         >
           {saving ? (
             <Loader2 size={14} className="animate-spin" />
@@ -177,7 +184,7 @@ export function Header() {
         </button>
         <button
           type="button"
-          disabled={running || !flowId}
+          disabled={!editable || running || !flowId}
           onClick={async () => {
             if (!flowId) return;
             // Auto-save before deploy
@@ -220,7 +227,7 @@ export function Header() {
             running
               ? "bg-green-800 text-green-300 cursor-wait"
               : "bg-green-600 hover:bg-green-700 text-white"
-          }`}
+          } disabled:opacity-50 disabled:cursor-not-allowed`}
         >
           {running ? (
             <Loader2 size={14} className="animate-spin" />
@@ -231,7 +238,7 @@ export function Header() {
         </button>
         <button
           type="button"
-          disabled={!canStop || !flowId}
+          disabled={!editable || !canStop || !flowId}
           title={
             deployed ? "Stop and take the public hooks offline" : undefined
           }
@@ -248,7 +255,7 @@ export function Header() {
             canStop
               ? "text-red-300 hover:bg-red-900/30"
               : "text-slate-600 cursor-not-allowed"
-          }`}
+          } disabled:opacity-50 disabled:cursor-not-allowed`}
         >
           <Square size={14} />
           <span>Stop</span>

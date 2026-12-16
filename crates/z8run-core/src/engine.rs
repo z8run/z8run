@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify, RwLock};
 use tracing::{debug, error, info, instrument, warn};
 use uuid::Uuid;
 
@@ -14,6 +14,14 @@ use crate::error::{Z8Error, Z8Result};
 use crate::flow::{Flow, FlowStatus};
 use crate::message::FlowMessage;
 use crate::scheduler::ExecutionPlan;
+
+/// Terminal result of an awaited flow execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionOutcome {
+    Completed,
+    Failed(String),
+    Stopped,
+}
 
 /// Event emitted by the engine during execution.
 #[derive(Debug, Clone)]
@@ -427,6 +435,29 @@ impl FlowEngine {
         flow: Flow,
         trigger_msg: Option<FlowMessage>,
     ) -> Z8Result<Uuid> {
+        self.start_execution(flow, trigger_msg, None).await
+    }
+
+    /// Executes a flow with a trigger message and waits for its terminal outcome.
+    /// Uses a dedicated oneshot signal; terminal events are still broadcast as usual.
+    pub async fn execute_with_trigger_and_wait(
+        &self,
+        flow: Flow,
+        trigger_msg: FlowMessage,
+    ) -> Z8Result<ExecutionOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.start_execution(flow, Some(trigger_msg), Some(tx))
+            .await?;
+        rx.await
+            .map_err(|_| Z8Error::Internal("execution task ended without an outcome".into()))
+    }
+
+    async fn start_execution(
+        &self,
+        flow: Flow,
+        trigger_msg: Option<FlowMessage>,
+        done: Option<oneshot::Sender<ExecutionOutcome>>,
+    ) -> Z8Result<Uuid> {
         let trace_id = trigger_msg
             .as_ref()
             .map(|m| m.trace_id)
@@ -477,7 +508,7 @@ impl FlowEngine {
                 .execute_plan(&flow_clone, &plan, trace_id, trigger_msg.as_ref(), &cancel)
                 .await;
 
-            if cancel.is_cancelled() {
+            let outcome = if cancel.is_cancelled() {
                 // Stopped by the user or by a caller that gave up (webhook
                 // timeout). `stop()`/`cancel_execution()` already set the
                 // status to `Stopped`; don't override it with Completed/Error,
@@ -490,6 +521,7 @@ impl FlowEngine {
                     trace_id,
                     duration_ms: start.elapsed().as_millis() as u64,
                 });
+                ExecutionOutcome::Stopped
             } else {
                 match result {
                     Ok(()) => {
@@ -503,6 +535,7 @@ impl FlowEngine {
                         engine
                             .set_execution_status(trace_id, FlowStatus::Completed)
                             .await;
+                        ExecutionOutcome::Completed
                     }
                     Err(e) => {
                         error!(error = %e, "Flow failed");
@@ -514,9 +547,10 @@ impl FlowEngine {
                         engine
                             .set_execution_status(trace_id, FlowStatus::Error)
                             .await;
+                        ExecutionOutcome::Failed(e.to_string())
                     }
                 }
-            }
+            };
 
             // FUNC-005: the flow has reached a terminal state (completed,
             // errored, or cancelled) and all terminal events have already been
@@ -524,6 +558,9 @@ impl FlowEngine {
             // unbounded and `active_flow_ids()` reports only genuinely-active
             // flows.
             engine.remove_execution(trace_id).await;
+            if let Some(done) = done {
+                let _ = done.send(outcome);
+            }
         });
 
         Ok(trace_id)
@@ -892,6 +929,41 @@ mod tests {
             !engine.active_flow_ids().await.contains(&flow_id),
             "active_flow_ids still reports a completed flow"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_and_wait_reports_completed_and_failed() {
+        let engine = FlowEngine::new();
+        engine
+            .register_node_type(Arc::new(crate::nodes::debug::DebugNodeFactory))
+            .await;
+
+        let flow = trivial_flow();
+        let node_id = flow.nodes[0].id;
+        let msg = FlowMessage::new(node_id, "trigger", serde_json::json!({}), Uuid::now_v7());
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.execute_with_trigger_and_wait(flow, msg),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome, ExecutionOutcome::Completed);
+
+        // No executor registered for this type: the root node fails.
+        let mut bad = Flow::new("Bad");
+        let n = Node::new("X", "missing_type").with_input("input", PortType::Any);
+        let nid = n.id;
+        bad.add_node(n);
+        let msg = FlowMessage::new(nid, "trigger", serde_json::json!({}), Uuid::now_v7());
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.execute_with_trigger_and_wait(bad, msg),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, ExecutionOutcome::Failed(e) if e.contains("missing_type")));
     }
 
     /// FUNC-004: the cancellation primitive must wake a driver already awaiting

@@ -4,17 +4,22 @@
 //! Uses wasmtime as the WebAssembly execution engine.
 
 pub mod executor;
+pub mod host;
 pub mod manifest;
 pub mod registry;
 pub mod sandbox;
 
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::info;
 use z8run_core::engine::FlowEngine;
 
 pub use executor::{WasmNodeExecutor, WasmNodeFactory};
-pub use manifest::{ManifestPort, PluginCapabilities, PluginManifest};
+pub use host::HostContext;
+pub use manifest::{
+    ManifestCredential, ManifestEvent, ManifestPort, PluginCapabilities, PluginManifest,
+};
 pub use registry::{PluginRegistry, RegisteredPlugin};
 pub use sandbox::{SandboxConfig, WasmSandbox};
 
@@ -99,6 +104,13 @@ async fn load_and_register_plugin(
     let wasm_bytes = tokio::fs::read(&plugin.wasm_path)
         .await
         .map_err(|e| RuntimeError::ModuleLoad(e.to_string()))?;
+    let wasm_sha256 = hex::encode(Sha256::digest(&wasm_bytes));
+    if wasm_sha256 != plugin.wasm_sha256 {
+        return Err(RuntimeError::Manifest(format!(
+            "plugin '{}' module changed after approval",
+            plugin.manifest.name
+        )));
+    }
 
     // Create factory from manifest and bytes
     let factory = WasmNodeFactory::from_manifest_and_bytes(plugin.manifest.clone(), wasm_bytes)?;

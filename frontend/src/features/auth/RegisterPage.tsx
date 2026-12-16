@@ -1,20 +1,22 @@
 import { AuthFormLayout } from "@/components/ui/AuthFormLayout";
+import { loginUrl, safeReturnTo } from "@/lib/returnTo";
 import { formInputClass, formLabelClass } from "@/lib/styles";
 import { useAuthStore } from "@/stores/authStore";
 import { UserPlus } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 export function RegisterPage() {
   const { register, loading, error, user, clearError } = useAuthStore();
   const navigate = useNavigate();
+  const returnTo = safeReturnTo(useSearchParams()[0].get("return_to")) ?? "/";
   const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
 
   useEffect(() => {
-    if (user) navigate("/");
-  }, [user, navigate]);
+    if (user) navigate(returnTo, { replace: true });
+  }, [user, navigate, returnTo]);
 
   useEffect(() => {
     clearError();
@@ -36,7 +38,7 @@ export function RegisterPage() {
       onSubmit={handleSubmit}
       footerText="Already have an account?"
       footerLinkText="Sign in"
-      footerLinkTo="/login"
+      footerLinkTo={loginUrl(returnTo, "/login")}
     >
       <div>
         <label htmlFor="register-email" className={formLabelClass}>

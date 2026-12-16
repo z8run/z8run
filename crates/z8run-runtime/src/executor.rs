@@ -5,9 +5,11 @@
 //! while never stalls the async runtime, and they are bounded by the
 //! sandbox's CPU, time and memory limits (A-10).
 
+use crate::host::HostContext;
 use crate::manifest::PluginManifest;
 use crate::sandbox::{SandboxConfig, WasmInstance, WasmSandbox};
 use crate::RuntimeError;
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
@@ -15,6 +17,26 @@ use wasmtime::Module;
 use z8run_core::engine::{NodeExecutor, NodeExecutorFactory};
 use z8run_core::error::{Z8Error, Z8Result};
 use z8run_core::message::FlowMessage;
+
+/// Internal node-config key consumed by the host and never passed to WASM.
+pub const HOST_CREDENTIALS_KEY: &str = "__credentials";
+
+/// Removes host-only credentials from the config sent to a plugin.
+pub fn split_host_credentials(
+    config: serde_json::Value,
+) -> (serde_json::Value, HashMap<String, String>) {
+    let serde_json::Value::Object(mut config) = config else {
+        return (config, HashMap::new());
+    };
+    let credentials = match config.remove(HOST_CREDENTIALS_KEY) {
+        Some(serde_json::Value::Object(credentials)) => credentials
+            .into_iter()
+            .filter_map(|(name, value)| value.as_str().map(|value| (name, value.to_owned())))
+            .collect(),
+        _ => HashMap::new(),
+    };
+    (serde_json::Value::Object(config), credentials)
+}
 
 /// Plugin calls allowed to run at once across the whole process (R-06).
 /// Per-call limits bound each call; this bounds how many threads and how
@@ -45,6 +67,8 @@ struct NodeState {
     instance: Option<WasmInstance>,
     /// Last configuration, re-applied to a fresh instance.
     config_json: Option<String>,
+    /// Host-only HTTP access and bound credentials.
+    host: Option<Arc<HostContext>>,
 }
 
 impl NodeState {
@@ -58,7 +82,7 @@ impl NodeState {
             let mut fresh = self
                 .plugin
                 .sandbox
-                .instantiate_module(&self.plugin.module)?;
+                .instantiate_module(&self.plugin.module, self.host.clone())?;
             if let Some(config) = &self.config_json {
                 fresh.call_configure(config)?;
             }
@@ -249,6 +273,10 @@ impl WasmNodeFactory {
 #[async_trait::async_trait]
 impl NodeExecutorFactory for WasmNodeFactory {
     async fn create(&self, config: serde_json::Value) -> Z8Result<Box<dyn NodeExecutor>> {
+        let (config, credentials) = split_host_credentials(config);
+        let host = (!self.manifest.capabilities.http_hosts.is_empty())
+            .then(|| Arc::new(HostContext::new(&self.manifest, credentials)));
+
         debug!(
             node_type = %self.manifest.name,
             "Creating WASM node executor instance"
@@ -259,6 +287,7 @@ impl NodeExecutorFactory for WasmNodeFactory {
                 plugin: Arc::clone(&self.plugin),
                 instance: None,
                 config_json: None,
+                host,
             })),
             node_type_name: self.manifest.name.clone(),
         };
@@ -279,5 +308,23 @@ impl NodeExecutorFactory for WasmNodeFactory {
 
     fn node_type(&self) -> &str {
         &self.manifest.name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_host_credentials_removes_secrets_from_plugin_config() {
+        let (config, credentials) = split_host_credentials(serde_json::json!({
+            "a": 1,
+            "__credentials": { "api": "s" }
+        }));
+        assert_eq!(config, serde_json::json!({ "a": 1 }));
+        assert_eq!(
+            credentials,
+            HashMap::from([("api".to_string(), "s".to_string())])
+        );
     }
 }

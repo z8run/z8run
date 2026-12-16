@@ -21,6 +21,8 @@ import {
   SessionResponseSchema,
   type StartFlowResponse,
   StartFlowResponseSchema,
+  type WorkspaceListResponse,
+  WorkspaceListResponseSchema,
 } from "./schemas";
 
 /** Parses `value` with `schema`, throwing `Invalid <what>: <details>`. */
@@ -43,6 +45,10 @@ export const assertAuthResponse = (value: unknown): AuthResponse =>
 /** Session probe response. */
 export const assertSessionResponse = (value: unknown): SessionResponse =>
   parseOrThrow(SessionResponseSchema, value, "session response");
+
+/** Workspaces the user belongs to. */
+export const assertWorkspaceList = (value: unknown): WorkspaceListResponse =>
+  parseOrThrow(WorkspaceListResponseSchema, value, "workspace list");
 
 /** The flow the editor loads onto the canvas. */
 export const assertFlowDetail = (value: unknown): FlowDetail =>

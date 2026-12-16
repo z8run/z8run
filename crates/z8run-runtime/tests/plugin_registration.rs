@@ -30,6 +30,7 @@ wasm_file = "plugin.wasm"
         ),
     )
     .unwrap();
+    z8run_runtime::registry::write_approval(&dir).unwrap();
 }
 
 #[tokio::test]
@@ -70,7 +71,7 @@ async fn a_bare_wasm_file_installs_and_loads_after_a_restart() {
 
     let registry = PluginRegistry::new(base.join("plugins"));
     assert_eq!(
-        registry.install_local(&src, &[]).await.unwrap(),
+        registry.install_local(&src, &[], false).await.unwrap(),
         "csv-parser"
     );
 
@@ -91,11 +92,14 @@ async fn broken_modules_are_rejected_and_leave_nothing_behind() {
 
     let garbage = base.join("garbage.wasm");
     std::fs::write(&garbage, b"not wasm").unwrap();
-    assert!(registry.install_local(&garbage, &[]).await.is_err());
+    assert!(registry.install_local(&garbage, &[], false).await.is_err());
 
     let no_exports = base.join("empty.wasm");
     std::fs::write(&no_exports, "(module)").unwrap();
-    let err = registry.install_local(&no_exports, &[]).await.unwrap_err();
+    let err = registry
+        .install_local(&no_exports, &[], false)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("missing exports"), "{err}");
 
     assert!(!plugins.join("garbage").exists() && !plugins.join("empty").exists());
@@ -113,17 +117,20 @@ async fn a_directory_install_copies_only_the_manifest_and_module() {
     std::fs::write(src.join("notes.txt"), "not part of the plugin").unwrap();
 
     let registry = PluginRegistry::new(base.join("plugins"));
-    assert_eq!(registry.install_local(&src, &[]).await.unwrap(), "source");
+    assert_eq!(
+        registry.install_local(&src, &[], false).await.unwrap(),
+        "source"
+    );
 
     let mut files: Vec<String> = std::fs::read_dir(base.join("plugins/source"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     files.sort();
-    assert_eq!(files, ["manifest.toml", "plugin.wasm"]);
+    assert_eq!(files, ["approval.toml", "manifest.toml", "plugin.wasm"]);
 
     // Installing the same name again is refused.
-    let again = registry.install_local(&src, &[]).await.unwrap_err();
+    let again = registry.install_local(&src, &[], false).await.unwrap_err();
     assert!(again.to_string().contains("already installed"), "{again}");
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -137,7 +144,13 @@ async fn manifests_cannot_point_outside_their_directory_or_use_odd_names() {
     let text = std::fs::read_to_string(&manifest).unwrap();
     std::fs::write(&manifest, text.replace("plugin.wasm", "../../secret.wasm")).unwrap();
 
-    install(&plugins, "Bad Name");
+    install(&plugins, "bad-name");
+    let bad_dir = plugins.join("bad-name");
+    let invalid_dir = plugins.join("Bad Name");
+    std::fs::rename(&bad_dir, &invalid_dir).unwrap();
+    let bad_manifest = invalid_dir.join("manifest.toml");
+    let text = std::fs::read_to_string(&bad_manifest).unwrap();
+    std::fs::write(&bad_manifest, text.replace("bad-name", "Bad Name")).unwrap();
 
     let registry = PluginRegistry::new(&plugins);
     assert_eq!(registry.scan().await.unwrap(), 0, "both are ignored");
@@ -171,6 +184,7 @@ async fn a_config_table_is_the_default_node_config() {
     let mut text = std::fs::read_to_string(&manifest).unwrap();
     text.push_str("\n[config]\nthreshold = 5\nmode = \"strict\"\n");
     std::fs::write(&manifest, text).unwrap();
+    z8run_runtime::registry::write_approval(&plugins.join("with-config")).unwrap();
 
     let registry = PluginRegistry::new(&plugins);
     registry.scan().await.unwrap();
@@ -189,10 +203,92 @@ async fn built_in_names_are_refused_at_install() {
     std::fs::write(&src, WASM).unwrap();
     let registry = PluginRegistry::new(base.join("plugins"));
     let err = registry
-        .install_local(&src, &["http-request".to_string()])
+        .install_local(&src, &["http-request".to_string()], false)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("built-in node"), "{err}");
     assert!(!base.join("plugins/http-request").exists());
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn unapproved_or_modified_plugins_are_not_loaded() {
+    let base = scratch();
+    let plugins = base.join("plugins");
+    install(&plugins, "unapproved");
+    std::fs::remove_file(plugins.join("unapproved/approval.toml")).unwrap();
+    let registry = PluginRegistry::new(&plugins);
+    assert_eq!(registry.scan().await.unwrap(), 0);
+
+    install(&plugins, "modified");
+    std::fs::write(plugins.join("modified/plugin.wasm"), format!("{WASM}\n")).unwrap();
+    let registry = PluginRegistry::new(&plugins);
+    assert_eq!(registry.scan().await.unwrap(), 0);
+    registry.approve_installed("modified").await.unwrap();
+    assert_eq!(registry.count().await, 1);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn capabilities_require_explicit_install_approval() {
+    let base = scratch();
+    let source = base.join("cap-plugin");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("plugin.wasm"), WASM).unwrap();
+    std::fs::write(
+        source.join("manifest.toml"),
+        r#"name = "cap-plugin"
+version = "0.1.0"
+description = "test"
+author = "test"
+category = "transform"
+inputs = []
+outputs = []
+wasm_file = "plugin.wasm"
+
+[capabilities]
+http_hosts = ["api.example.com"]
+"#,
+    )
+    .unwrap();
+    let registry = PluginRegistry::new(base.join("plugins"));
+    let err = registry
+        .install_local(&source, &[], false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("re-run with --approve"), "{err}");
+    registry.install_local(&source, &[], true).await.unwrap();
+    assert!(base.join("plugins/cap-plugin/approval.toml").is_file());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn manifest_capability_validation() {
+    let manifest = |extra: &str| {
+        z8run_runtime::PluginManifest::from_toml(&format!(
+            "name = \"test-plugin\"\nversion = \"0.1.0\"\ndescription = \"test\"\nauthor = \"test\"\ncategory = \"transform\"\ninputs = []\noutputs = []\nwasm_file = \"plugin.wasm\"\n{extra}"
+        ))
+        .unwrap()
+    };
+    let host_mismatch = manifest(
+        "[capabilities]\nhttp_hosts = [\"api.example.com\"]\n[[credentials]]\nname = \"api\"\nhosts = [\"other.example.com\"]\nheader = \"Authorization\"",
+    );
+    assert!(host_mismatch
+        .validate()
+        .unwrap_err()
+        .contains("credential 'api' may only be sent to hosts listed in capabilities.http_hosts"));
+
+    let forbidden_header = manifest(
+        "[capabilities]\nhttp_hosts = [\"api.example.com\"]\n[[credentials]]\nname = \"api\"\nhosts = [\"api.example.com\"]\nheader = \"cookie\"",
+    );
+    assert!(forbidden_header
+        .validate()
+        .unwrap_err()
+        .contains("credential 'api' uses a forbidden header 'cookie'"));
+
+    let invalid_host = manifest("[capabilities]\nhttp_hosts = [\"https://x\"]");
+    assert!(invalid_host
+        .validate()
+        .unwrap_err()
+        .contains("invalid http host 'https://x'"));
 }

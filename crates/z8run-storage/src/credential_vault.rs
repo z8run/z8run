@@ -14,28 +14,40 @@ use crate::StorageError;
 
 /// Trait for the credentials vault.
 ///
-/// Every operation is scoped to a `user_id` so that credentials are isolated
-/// per user: one user can never read, overwrite, or delete another user's
-/// secrets, and two users may reuse the same key name independently.
+/// Secrets are isolated per workspace: a key name is unique inside a
+/// workspace, two workspaces may reuse it independently, and no operation can
+/// read, overwrite, or delete another workspace's secret.
 #[async_trait::async_trait]
 pub trait CredentialVault: Send + Sync {
-    /// Stores an encrypted credential for the given user.
-    async fn store(&self, user_id: Uuid, key: &str, value: &str) -> Result<(), StorageError>;
+    /// Stores an encrypted credential in a workspace. `created_by` is
+    /// attribution stored on insert only.
+    async fn store_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        key: &str,
+        value: &str,
+        created_by: Option<Uuid>,
+    ) -> Result<(), StorageError>;
 
-    /// Retrieves a decrypted credential owned by the given user.
-    async fn retrieve(&self, user_id: Uuid, key: &str) -> Result<String, StorageError>;
+    /// Retrieves a decrypted credential of a workspace.
+    async fn retrieve_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        key: &str,
+    ) -> Result<String, StorageError>;
 
-    /// Deletes a credential owned by the given user.
-    async fn delete(&self, user_id: Uuid, key: &str) -> Result<(), StorageError>;
+    /// Deletes a credential of a workspace.
+    async fn delete_in_workspace(&self, workspace_id: Uuid, key: &str) -> Result<(), StorageError>;
 
-    /// Lists the keys owned by the given user (without values).
-    async fn list_keys(&self, user_id: Uuid) -> Result<Vec<String>, StorageError>;
+    /// Lists the keys of a workspace (without values).
+    async fn list_keys_in_workspace(&self, workspace_id: Uuid)
+        -> Result<Vec<String>, StorageError>;
 
     /// Issues a short-lived temporary token for a WASM node, scoped to the
-    /// credential's owner.
-    async fn issue_temporary_token(
+    /// credential's workspace.
+    async fn issue_temporary_token_in_workspace(
         &self,
-        user_id: Uuid,
+        workspace_id: Uuid,
         credential_key: &str,
         ttl_seconds: u64,
     ) -> Result<String, StorageError>;
@@ -90,6 +102,24 @@ impl VaultCrypto {
             .decrypt(nonce, ciphertext)
             .map_err(|e| StorageError::Encryption(format!("Decryption failed: {}", e)))
     }
+
+    /// Builds the temporary token handed to WASM nodes:
+    /// `hex(nonce):hex(encrypt(value|expiry))`.
+    pub fn temporary_token(&self, value: &str, ttl_seconds: u64) -> Result<String, StorageError> {
+        use std::fmt::Write;
+        let expiry = chrono::Utc::now().timestamp() + ttl_seconds as i64;
+        let (ciphertext, nonce) = self.encrypt(format!("{}|{}", value, expiry).as_bytes())?;
+
+        let mut token = String::new();
+        for b in &nonce {
+            write!(token, "{:02x}", b).unwrap();
+        }
+        token.push(':');
+        for b in &ciphertext {
+            write!(token, "{:02x}", b).unwrap();
+        }
+        Ok(token)
+    }
 }
 
 /// PostgreSQL-backed credential vault using AES-256-GCM.
@@ -109,19 +139,26 @@ impl PgCredentialVault {
 
 #[async_trait::async_trait]
 impl CredentialVault for PgCredentialVault {
-    async fn store(&self, user_id: Uuid, key: &str, value: &str) -> Result<(), StorageError> {
+    async fn store_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        key: &str,
+        value: &str,
+        created_by: Option<Uuid>,
+    ) -> Result<(), StorageError> {
         let (ciphertext, nonce) = self.crypto.encrypt(value.as_bytes())?;
         let now = chrono::Utc::now();
 
         sqlx::query(
-            r#"INSERT INTO credentials (user_id, key, encrypted_value, nonce, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6)
-               ON CONFLICT(user_id, key) DO UPDATE SET
+            r#"INSERT INTO credentials (workspace_id, user_id, key, encrypted_value, nonce, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)
+               ON CONFLICT(workspace_id, key) DO UPDATE SET
                    encrypted_value = EXCLUDED.encrypted_value,
                    nonce = EXCLUDED.nonce,
                    updated_at = EXCLUDED.updated_at"#,
         )
-        .bind(user_id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(created_by.map(|u| u.to_string()))
         .bind(key)
         .bind(&ciphertext)
         .bind(&nonce)
@@ -133,11 +170,15 @@ impl CredentialVault for PgCredentialVault {
         Ok(())
     }
 
-    async fn retrieve(&self, user_id: Uuid, key: &str) -> Result<String, StorageError> {
+    async fn retrieve_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        key: &str,
+    ) -> Result<String, StorageError> {
         let row: (Vec<u8>, Vec<u8>) = sqlx::query_as(
-            "SELECT encrypted_value, nonce FROM credentials WHERE user_id = $1 AND key = $2",
+            "SELECT encrypted_value, nonce FROM credentials WHERE workspace_id = $1 AND key = $2",
         )
-        .bind(user_id.to_string())
+        .bind(workspace_id.to_string())
         .bind(key)
         .fetch_optional(&self.pool)
         .await?
@@ -148,50 +189,37 @@ impl CredentialVault for PgCredentialVault {
             .map_err(|e| StorageError::Encryption(format!("Invalid UTF-8: {}", e)))
     }
 
-    async fn delete(&self, user_id: Uuid, key: &str) -> Result<(), StorageError> {
-        sqlx::query("DELETE FROM credentials WHERE user_id = $1 AND key = $2")
-            .bind(user_id.to_string())
+    async fn delete_in_workspace(&self, workspace_id: Uuid, key: &str) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM credentials WHERE workspace_id = $1 AND key = $2")
+            .bind(workspace_id.to_string())
             .bind(key)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
-    async fn list_keys(&self, user_id: Uuid) -> Result<Vec<String>, StorageError> {
+    async fn list_keys_in_workspace(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<String>, StorageError> {
         let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT key FROM credentials WHERE user_id = $1 ORDER BY key")
-                .bind(user_id.to_string())
+            sqlx::query_as("SELECT key FROM credentials WHERE workspace_id = $1 ORDER BY key")
+                .bind(workspace_id.to_string())
                 .fetch_all(&self.pool)
                 .await?;
         Ok(rows.into_iter().map(|(k,)| k).collect())
     }
 
-    async fn issue_temporary_token(
+    async fn issue_temporary_token_in_workspace(
         &self,
-        user_id: Uuid,
+        workspace_id: Uuid,
         credential_key: &str,
         ttl_seconds: u64,
     ) -> Result<String, StorageError> {
-        // Retrieve the actual credential
-        let value = self.retrieve(user_id, credential_key).await?;
-
-        // Create a temporary token: base64(encrypted(value + expiry))
-        let expiry = chrono::Utc::now().timestamp() + ttl_seconds as i64;
-        let token_data = format!("{}|{}", value, expiry);
-        let (ciphertext, nonce) = self.crypto.encrypt(token_data.as_bytes())?;
-
-        // Encode as base64: nonce:ciphertext
-        use std::fmt::Write;
-        let mut token = String::new();
-        for b in &nonce {
-            write!(token, "{:02x}", b).unwrap();
-        }
-        token.push(':');
-        for b in &ciphertext {
-            write!(token, "{:02x}", b).unwrap();
-        }
-
-        Ok(token)
+        let value = self
+            .retrieve_in_workspace(workspace_id, credential_key)
+            .await?;
+        self.crypto.temporary_token(&value, ttl_seconds)
     }
 }
 
@@ -212,19 +240,26 @@ impl SqliteCredentialVault {
 
 #[async_trait::async_trait]
 impl CredentialVault for SqliteCredentialVault {
-    async fn store(&self, user_id: Uuid, key: &str, value: &str) -> Result<(), StorageError> {
+    async fn store_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        key: &str,
+        value: &str,
+        created_by: Option<Uuid>,
+    ) -> Result<(), StorageError> {
         let (ciphertext, nonce) = self.crypto.encrypt(value.as_bytes())?;
         let now = chrono::Utc::now().to_rfc3339();
 
         sqlx::query(
-            r#"INSERT INTO credentials (user_id, key, encrypted_value, nonce, created_at, updated_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-               ON CONFLICT(user_id, key) DO UPDATE SET
+            r#"INSERT INTO credentials (workspace_id, user_id, key, encrypted_value, nonce, created_at, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+               ON CONFLICT(workspace_id, key) DO UPDATE SET
                    encrypted_value = excluded.encrypted_value,
                    nonce = excluded.nonce,
                    updated_at = excluded.updated_at"#,
         )
-        .bind(user_id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(created_by.map(|u| u.to_string()))
         .bind(key)
         .bind(&ciphertext)
         .bind(&nonce)
@@ -236,11 +271,15 @@ impl CredentialVault for SqliteCredentialVault {
         Ok(())
     }
 
-    async fn retrieve(&self, user_id: Uuid, key: &str) -> Result<String, StorageError> {
+    async fn retrieve_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        key: &str,
+    ) -> Result<String, StorageError> {
         let row: (Vec<u8>, Vec<u8>) = sqlx::query_as(
-            "SELECT encrypted_value, nonce FROM credentials WHERE user_id = ?1 AND key = ?2",
+            "SELECT encrypted_value, nonce FROM credentials WHERE workspace_id = ?1 AND key = ?2",
         )
-        .bind(user_id.to_string())
+        .bind(workspace_id.to_string())
         .bind(key)
         .fetch_optional(&self.pool)
         .await?
@@ -251,52 +290,44 @@ impl CredentialVault for SqliteCredentialVault {
             .map_err(|e| StorageError::Encryption(format!("Invalid UTF-8: {}", e)))
     }
 
-    async fn delete(&self, user_id: Uuid, key: &str) -> Result<(), StorageError> {
-        sqlx::query("DELETE FROM credentials WHERE user_id = ?1 AND key = ?2")
-            .bind(user_id.to_string())
+    async fn delete_in_workspace(&self, workspace_id: Uuid, key: &str) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM credentials WHERE workspace_id = ?1 AND key = ?2")
+            .bind(workspace_id.to_string())
             .bind(key)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
-    async fn list_keys(&self, user_id: Uuid) -> Result<Vec<String>, StorageError> {
+    async fn list_keys_in_workspace(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<String>, StorageError> {
         let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT key FROM credentials WHERE user_id = ?1 ORDER BY key")
-                .bind(user_id.to_string())
+            sqlx::query_as("SELECT key FROM credentials WHERE workspace_id = ?1 ORDER BY key")
+                .bind(workspace_id.to_string())
                 .fetch_all(&self.pool)
                 .await?;
         Ok(rows.into_iter().map(|(k,)| k).collect())
     }
 
-    async fn issue_temporary_token(
+    async fn issue_temporary_token_in_workspace(
         &self,
-        user_id: Uuid,
+        workspace_id: Uuid,
         credential_key: &str,
         ttl_seconds: u64,
     ) -> Result<String, StorageError> {
-        let value = self.retrieve(user_id, credential_key).await?;
-        let expiry = chrono::Utc::now().timestamp() + ttl_seconds as i64;
-        let token_data = format!("{}|{}", value, expiry);
-        let (ciphertext, nonce) = self.crypto.encrypt(token_data.as_bytes())?;
-
-        use std::fmt::Write;
-        let mut token = String::new();
-        for b in &nonce {
-            write!(token, "{:02x}", b).unwrap();
-        }
-        token.push(':');
-        for b in &ciphertext {
-            write!(token, "{:02x}", b).unwrap();
-        }
-
-        Ok(token)
+        let value = self
+            .retrieve_in_workspace(workspace_id, credential_key)
+            .await?;
+        self.crypto.temporary_token(&value, ttl_seconds)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repository::personal_workspace_id;
 
     #[test]
     fn test_vault_crypto_roundtrip() {
@@ -336,9 +367,9 @@ mod tests {
         assert!(crypto2.decrypt(&ciphertext, &nonce).is_err());
     }
 
-    /// Builds an in-memory SQLite vault with a single shared connection so the
-    /// in-memory database survives across queries.
-    async fn memory_vault() -> SqliteCredentialVault {
+    /// An in-memory SQLite vault (single shared connection so the database
+    /// survives across queries) plus the storage used to register users.
+    async fn memory_vault() -> (SqliteCredentialVault, crate::sqlite::SqliteStorage) {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -347,53 +378,176 @@ mod tests {
         crate::migration::run_sqlite_migrations(&pool)
             .await
             .expect("run migrations");
-        SqliteCredentialVault::new(pool, "test-vault-secret")
+        (
+            SqliteCredentialVault::new(pool.clone(), "test-vault-secret"),
+            crate::sqlite::SqliteStorage::from_pool(pool),
+        )
     }
 
-    #[tokio::test]
-    async fn test_vault_is_isolated_per_user() {
-        let vault = memory_vault().await;
-        let alice = Uuid::now_v7();
-        let bob = Uuid::now_v7();
-
-        // Both users store a credential under the SAME key name.
-        vault.store(alice, "api_key", "alice-secret").await.unwrap();
-        vault.store(bob, "api_key", "bob-secret").await.unwrap();
-
-        // Each user retrieves only their own value.
-        assert_eq!(
-            vault.retrieve(alice, "api_key").await.unwrap(),
-            "alice-secret"
-        );
-        assert_eq!(vault.retrieve(bob, "api_key").await.unwrap(), "bob-secret");
-
-        // A user cannot read a key they never stored.
-        assert!(vault.retrieve(alice, "bob_only").await.is_err());
-
-        // list_keys is scoped per user.
-        assert_eq!(vault.list_keys(alice).await.unwrap(), vec!["api_key"]);
-        assert_eq!(vault.list_keys(bob).await.unwrap(), vec!["api_key"]);
-    }
-
-    #[tokio::test]
-    async fn test_vault_delete_only_affects_owner() {
-        let vault = memory_vault().await;
-        let alice = Uuid::now_v7();
-        let bob = Uuid::now_v7();
-
-        vault
-            .store(alice, "shared_name", "alice-secret")
+    async fn register(storage: &crate::sqlite::SqliteStorage, name: &str) -> Uuid {
+        use crate::repository::{UserRecord, UserRepository};
+        let id = Uuid::now_v7();
+        storage
+            .create_user(&UserRecord {
+                id,
+                email: format!("{name}@example.com"),
+                username: name.to_string(),
+                password_hash: "x".to_string(),
+                roles: vec!["user".to_string()],
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            })
             .await
             .unwrap();
-        vault.store(bob, "shared_name", "bob-secret").await.unwrap();
+        id
+    }
 
-        // Alice deletes her key; Bob's identically-named key is untouched.
-        vault.delete(alice, "shared_name").await.unwrap();
+    #[tokio::test]
+    async fn vault_is_isolated_per_workspace() {
+        let (vault, storage) = memory_vault().await;
+        let alice = register(&storage, "alice").await;
+        let bob = register(&storage, "bob").await;
+        let alice_workspace = personal_workspace_id(alice);
+        let bob_workspace = personal_workspace_id(bob);
 
-        assert!(vault.retrieve(alice, "shared_name").await.is_err());
+        vault
+            .store_in_workspace(alice_workspace, "api_key", "alice-secret", Some(alice))
+            .await
+            .unwrap();
+        vault
+            .store_in_workspace(bob_workspace, "api_key", "bob-secret", Some(bob))
+            .await
+            .unwrap();
+
         assert_eq!(
-            vault.retrieve(bob, "shared_name").await.unwrap(),
+            vault
+                .retrieve_in_workspace(alice_workspace, "api_key")
+                .await
+                .unwrap(),
+            "alice-secret"
+        );
+        assert_eq!(
+            vault
+                .retrieve_in_workspace(bob_workspace, "api_key")
+                .await
+                .unwrap(),
             "bob-secret"
         );
+        assert!(vault
+            .retrieve_in_workspace(alice_workspace, "bob_only")
+            .await
+            .is_err());
+        assert_eq!(
+            vault.list_keys_in_workspace(alice_workspace).await.unwrap(),
+            vec!["api_key"]
+        );
+        assert_eq!(
+            vault.list_keys_in_workspace(bob_workspace).await.unwrap(),
+            vec!["api_key"]
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_delete_only_affects_its_workspace() {
+        let (vault, storage) = memory_vault().await;
+        let alice = register(&storage, "alice").await;
+        let bob = register(&storage, "bob").await;
+        let alice_workspace = personal_workspace_id(alice);
+        let bob_workspace = personal_workspace_id(bob);
+
+        vault
+            .store_in_workspace(alice_workspace, "shared_name", "alice-secret", Some(alice))
+            .await
+            .unwrap();
+        vault
+            .store_in_workspace(bob_workspace, "shared_name", "bob-secret", Some(bob))
+            .await
+            .unwrap();
+
+        vault
+            .delete_in_workspace(alice_workspace, "shared_name")
+            .await
+            .unwrap();
+        assert!(vault
+            .retrieve_in_workspace(alice_workspace, "shared_name")
+            .await
+            .is_err());
+        assert_eq!(
+            vault
+                .retrieve_in_workspace(bob_workspace, "shared_name")
+                .await
+                .unwrap(),
+            "bob-secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_repository_vault_is_scoped_to_the_workspace() {
+        use crate::repository::WorkspaceRepository;
+        let (vault, storage) = memory_vault().await;
+        let alice = register(&storage, "alice").await;
+        let team = storage.create_workspace(alice, "team").await.unwrap().id;
+        let personal = personal_workspace_id(alice);
+
+        // Same key name in two workspaces of one user stays independent.
+        vault
+            .store_in_workspace(team, "k", "team-secret", Some(alice))
+            .await
+            .unwrap();
+        vault
+            .store_in_workspace(personal, "k", "personal-secret", Some(alice))
+            .await
+            .unwrap();
+        assert_eq!(
+            vault.retrieve_in_workspace(team, "k").await.unwrap(),
+            "team-secret"
+        );
+        assert_eq!(
+            vault.retrieve_in_workspace(personal, "k").await.unwrap(),
+            "personal-secret"
+        );
+
+        // A third workspace sees nothing, cannot delete, and its write does not
+        // touch the others.
+        let other = Uuid::now_v7();
+        assert!(vault.retrieve_in_workspace(other, "k").await.is_err());
+        assert!(vault
+            .list_keys_in_workspace(other)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(vault
+            .issue_temporary_token_in_workspace(other, "k", 60)
+            .await
+            .is_err());
+        vault.delete_in_workspace(other, "k").await.unwrap();
+        assert_eq!(
+            vault.retrieve_in_workspace(team, "k").await.unwrap(),
+            "team-secret"
+        );
+
+        // Rewriting inside the workspace replaces the value, and the encrypted
+        // bytes are what the vault wrote (no plaintext at rest).
+        vault
+            .store_in_workspace(team, "k", "rotated", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            vault.retrieve_in_workspace(team, "k").await.unwrap(),
+            "rotated"
+        );
+        let raw: (Vec<u8>,) = sqlx::query_as(
+            "SELECT encrypted_value FROM credentials WHERE workspace_id = ?1 AND key = 'k'",
+        )
+        .bind(team.to_string())
+        .fetch_one(&vault.pool)
+        .await
+        .unwrap();
+        assert!(!raw.0.windows(7).any(|w| w == b"rotated"));
+        assert!(vault
+            .issue_temporary_token_in_workspace(team, "k", 60)
+            .await
+            .unwrap()
+            .contains(':'));
     }
 }

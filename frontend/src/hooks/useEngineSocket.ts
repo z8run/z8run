@@ -297,6 +297,31 @@ function removeRef() {
   }
 }
 
+/** Drops the current socket (and its logs) and opens a fresh one, so the
+ *  server re-authenticates with the session cookie of the new workspace. */
+export function reconnectEngineSocket() {
+  useEngineStore.getState().clearLogs();
+  useEngineStore.setState({
+    running: false,
+    nodeMap: {},
+    nodeInfoMap: {},
+    streamingNodes: {},
+  });
+  pendingNodeEvents = [];
+  cancelScheduledConnect();
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (ws) {
+    ws.onclose = null;
+    ws.close();
+    ws = null;
+    useEngineStore.getState().setConnected(false);
+  }
+  if (refCount > 0) scheduleConnect();
+}
+
 /**
  * Hook that manages the WebSocket connection to /ws/engine.
  *

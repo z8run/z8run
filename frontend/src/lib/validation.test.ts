@@ -45,21 +45,25 @@ describe("create / import", () => {
 });
 
 describe("start", () => {
+  const revision = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
   const ok = {
     flow_id: "f",
     status: "deployed",
+    deployment_revision_id: revision,
     node_map: { t: "4c21a861" },
     routes: [{ method: "POST", path: "/hook/f/echo" }],
   };
 
   it("accepts deployed and running responses", () => {
     expect(assertStartResponse(ok).node_map.t).toBe("4c21a861");
+    expect(assertStartResponse(ok).deployment_revision_id).toBe(revision);
     expect(
       assertStartResponse({
         ...ok,
         status: "running",
         trace_id: "tr",
         routes: undefined,
+        deployment_revision_id: undefined,
       }).status,
     ).toBe("running");
   });
@@ -69,6 +73,9 @@ describe("start", () => {
       /node_map/,
     );
     expect(() => assertStartResponse({ ...ok, node_map: [] })).toThrow();
+    expect(() =>
+      assertStartResponse({ ...ok, deployment_revision_id: "not-a-uuid" }),
+    ).toThrow(/deployment_revision_id/);
     expect(() =>
       assertStartResponse({ ...ok, routes: [{ method: 1 }] }),
     ).toThrow(/routes/);

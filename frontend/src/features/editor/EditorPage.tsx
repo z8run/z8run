@@ -1,6 +1,8 @@
 import { flowsApi } from "@/api/flows";
 import { Header } from "@/components/layout/Header";
 import { useEngineSocket } from "@/hooks/useEngineSocket";
+import { canEdit } from "@/lib/returnTo";
+import { useAuthStore } from "@/stores/authStore";
 import { useFlowStore } from "@/stores/flowStore";
 import { findNodeDefinition, usePluginStore } from "@/stores/pluginStore";
 import { useUIStore } from "@/stores/uiStore";
@@ -11,7 +13,8 @@ import {
   ReactFlowProvider,
   useReactFlow,
 } from "@xyflow/react";
-import { useCallback, useEffect } from "react";
+import { HTTPError } from "ky";
+import { useCallback, useEffect, useRef } from "react";
 import { useParams } from "react-router-dom";
 import { FlowCanvas } from "./canvas/FlowCanvas";
 import { ConfigPanel } from "./panels/ConfigPanel";
@@ -23,6 +26,9 @@ function EditorInner() {
   const { id } = useParams<{ id: string }>();
   const setFlow = useFlowStore((s) => s.setFlow);
   const setLoadError = useFlowStore((s) => s.setLoadError);
+  const activeWorkspaceId = useAuthStore((s) => s.user?.active_workspace_id);
+  const editable = canEdit(useAuthStore((s) => s.user?.workspace_role));
+  const lastWorkspaceId = useRef(activeWorkspaceId);
   const saveFlow = useFlowStore((s) => s.saveFlow);
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const reactFlow = useReactFlow();
@@ -32,11 +38,15 @@ function EditorInner() {
   // Enrich nodes with inputs/outputs from the node definitions if missing
   useEffect(() => {
     if (!id) return;
+    const allowDeepLinkSwitch = lastWorkspaceId.current === activeWorkspaceId;
+    lastWorkspaceId.current = activeWorkspaceId;
+    let cancelled = false;
     usePluginStore
       .getState()
       .load()
       .then(() => flowsApi.get(id))
       .then((flow) => {
+        if (cancelled) return;
         const rawNodes = (flow.canvas_nodes ?? []) as Node<Z8NodeData>[];
         const nodes = rawNodes.map((node) => {
           const data = node.data;
@@ -64,7 +74,24 @@ function EditorInner() {
         setFlow(flow.id, flow.name, nodes, edges);
         useFlowStore.getState().setDeployed(flow.deployed === true);
       })
-      .catch((err: unknown) => {
+      .catch(async (err: unknown) => {
+        if (cancelled) return;
+        // A deep link opened under the current workspace can switch to a
+        // member workspace. A manual selector change must not be undone.
+        if (
+          allowDeepLinkSwitch &&
+          err instanceof HTTPError &&
+          err.response.status === 404
+        ) {
+          try {
+            if (await useAuthStore.getState().switchForFlow(id)) {
+              window.location.reload();
+              return;
+            }
+          } catch {
+            // not a member: keep the original 404
+          }
+        }
         // A malformed flow response (e.g. failed runtime validation) or a
         // network failure lands here. Log it and surface via loadError instead
         // of leaving the editor silently stuck on an empty canvas.
@@ -73,7 +100,10 @@ function EditorInner() {
           err instanceof Error ? err.message : "Failed to load flow";
         setLoadError(message);
       });
-  }, [id, setFlow, setLoadError]);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspaceId, id, setFlow, setLoadError]);
 
   // Ctrl+S / Cmd+S keyboard shortcut
   const handleKeyDown = useCallback(
@@ -81,7 +111,7 @@ function EditorInner() {
       if ((e.metaKey || e.ctrlKey) && e.key === "s") {
         e.preventDefault();
         const { dirty } = useFlowStore.getState();
-        if (dirty) {
+        if (dirty && canEdit(useAuthStore.getState().user?.workspace_role)) {
           saveFlow(reactFlow.getViewport());
         }
       }
@@ -101,12 +131,12 @@ function EditorInner() {
     <div className="h-screen flex flex-col">
       <Header />
       <div className="flex flex-1 overflow-hidden">
-        {sidebarOpen && <NodePalette />}
+        {sidebarOpen && editable ? <NodePalette /> : null}
         <div className="flex-1 flex flex-col">
           <FlowCanvas />
           <ExecutionLog />
         </div>
-        <ConfigPanel />
+        {editable ? <ConfigPanel /> : null}
       </div>
     </div>
   );

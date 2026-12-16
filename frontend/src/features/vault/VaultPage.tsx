@@ -1,6 +1,8 @@
 import { vaultApi } from "@/api/vault";
+import { WorkspaceSelector } from "@/components/layout/WorkspaceSelector";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { generateRandomSecret } from "@/lib/crypto";
+import { canEdit } from "@/lib/returnTo";
 import { useAuthStore } from "@/stores/authStore";
 import {
   AlertTriangle,
@@ -21,6 +23,10 @@ export function VaultPage() {
   const navigate = useNavigate();
   const { logout, user } = useAuthStore();
 
+  const workspaceId = user?.active_workspace_id;
+  // Vault access is editor/owner only (enforced by the backend).
+  const editable = canEdit(user?.workspace_role);
+
   const [keys, setKeys] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [newKey, setNewKey] = useState("");
@@ -35,23 +41,38 @@ export function VaultPage() {
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const loadKeys = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await vaultApi.list();
-      setKeys(res.keys);
-    } catch (e) {
-      console.error("Failed to load vault keys", e);
-      setError("Failed to load credentials");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadKeys = useCallback(
+    async (isCancelled: () => boolean = () => false) => {
+      if (isCancelled()) return;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await vaultApi.list();
+        if (!isCancelled()) setKeys(res.keys);
+      } catch (e) {
+        console.error("Failed to load vault keys", e);
+        if (!isCancelled()) setError("Failed to load credentials");
+      } finally {
+        if (!isCancelled()) setLoading(false);
+      }
+    },
+    [],
+  );
 
+  // Drop everything from the previous workspace, then reload.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: workspaceId is the trigger
   useEffect(() => {
-    loadKeys();
-  }, [loadKeys]);
+    let cancelled = false;
+    setKeys([]);
+    setRevealedValues({});
+    setVisibleKeys(new Set());
+    setShowAddForm(false);
+    if (editable) loadKeys(() => cancelled);
+    else setLoading(false);
+    return () => {
+      cancelled = true;
+    };
+  }, [loadKeys, workspaceId, editable]);
 
   const handleStore = async () => {
     if (!newKey.trim() || !newValue.trim()) {
@@ -100,6 +121,7 @@ export function VaultPage() {
   };
 
   const toggleReveal = async (key: string) => {
+    const ws = useAuthStore.getState().user?.active_workspace_id;
     if (visibleKeys.has(key)) {
       setVisibleKeys((prev) => {
         const n = new Set(prev);
@@ -110,10 +132,12 @@ export function VaultPage() {
     }
     try {
       const res = await vaultApi.get(key);
+      if (useAuthStore.getState().user?.active_workspace_id !== ws) return;
       setRevealedValues((prev) => ({ ...prev, [key]: res.value }));
       setVisibleKeys((prev) => new Set(prev).add(key));
     } catch (e) {
       console.error("Failed to retrieve credential", e);
+      if (useAuthStore.getState().user?.active_workspace_id !== ws) return;
       setError("Failed to retrieve credential");
     }
   };
@@ -149,6 +173,7 @@ export function VaultPage() {
             </div>
           </div>
           <div className="flex items-center gap-3">
+            <WorkspaceSelector />
             {user && (
               <span className="text-xs text-slate-500">{user.email}</span>
             )}
@@ -193,8 +218,10 @@ export function VaultPage() {
           <button
             type="button"
             onClick={() => setShowAddForm(true)}
+            disabled={!editable}
             className="flex items-center gap-2 px-4 py-2 bg-z8-600 hover:bg-z8-700
-              text-white text-sm font-medium rounded-lg transition-colors"
+              text-white text-sm font-medium rounded-lg transition-colors
+              disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Plus size={16} />
             Add Secret
@@ -301,7 +328,11 @@ export function VaultPage() {
         )}
 
         {/* Credentials list */}
-        {loading ? (
+        {!editable ? (
+          <p className="text-center text-slate-500 py-20 text-sm">
+            Your role in this workspace does not allow access to credentials.
+          </p>
+        ) : loading ? (
           <div className="text-center text-slate-500 py-20">
             <Loader2 size={24} className="animate-spin mx-auto mb-3" />
             <p>Loading credentials...</p>

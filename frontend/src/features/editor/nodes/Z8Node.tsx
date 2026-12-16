@@ -1,4 +1,6 @@
 import { NODE_ICON_MAP } from "@/lib/nodeDefinitions";
+import { canEdit } from "@/lib/returnTo";
+import { useAuthStore } from "@/stores/authStore";
 import { useUIStore } from "@/stores/uiStore";
 import type { Z8NodeData } from "@/types/flow";
 import { CATEGORY_COLORS, PORT_COLORS } from "@/types/flow";
@@ -33,6 +35,7 @@ function Z8NodeComponent({ id, data, selected }: NodeProps) {
   try {
     const nodeData = data as unknown as Z8NodeData;
     const openConfigPanel = useUIStore((s) => s.openConfigPanel);
+    const editable = canEdit(useAuthStore((s) => s.user?.workspace_role));
     const { deleteElements } = useReactFlow();
 
     const icon = nodeData?.icon ?? "Code";
@@ -69,15 +72,17 @@ function Z8NodeComponent({ id, data, selected }: NodeProps) {
         onDoubleClick={() => openConfigPanel(id)}
       >
         {/* Delete button */}
-        <button
-          type="button"
-          onClick={handleDelete}
-          className="absolute -top-2 -right-2 w-5 h-5 rounded-full bg-red-600 hover:bg-red-500
-            flex items-center justify-center opacity-0 group-hover/node:opacity-100
-            transition-opacity z-10 shadow-md"
-        >
-          <X size={12} className="text-white" />
-        </button>
+        {editable && (
+          <button
+            type="button"
+            onClick={handleDelete}
+            className="absolute -top-2 -right-2 w-5 h-5 rounded-full bg-red-600 hover:bg-red-500
+              flex items-center justify-center opacity-0 group-hover/node:opacity-100
+              transition-opacity z-10 shadow-md"
+          >
+            <X size={12} className="text-white" />
+          </button>
+        )}
 
         {/* Header */}
         <div

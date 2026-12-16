@@ -53,6 +53,7 @@ wasmtime = "48"
 # Authentication
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 argon2 = "0.5"
+openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest", "rustls-tls"] }
 
 # Async traits
 async-trait = "0.1"

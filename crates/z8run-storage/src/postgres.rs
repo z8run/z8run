@@ -6,10 +6,12 @@ use uuid::Uuid;
 use z8run_core::flow::Flow;
 
 use crate::repository::{
-    ExecutionRecord, ExecutionRepository, FlowRepository, HookMatch, HookRoute, UserRecord,
-    UserRepository,
+    personal_workspace_id, ExecutionRecord, ExecutionRepository, FlowRepository, HookRoute,
+    IntegrationIngressContext, IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunClaim,
+    IntegrationRunState, IntegrationRunStatus, UserRecord, UserRepository, Workspace,
+    WorkspaceHookMatch, WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
 };
-use crate::StorageError;
+use crate::{conflict_or_db, oidc_username, StorageError};
 
 /// PostgreSQL-backed storage for flows and executions.
 #[derive(Clone)]
@@ -41,20 +43,69 @@ impl PgStorage {
     pub async fn migrate(&self) -> Result<(), StorageError> {
         crate::migration::run_pg_migrations(&self.pool).await
     }
+    async fn history_rows(
+        &self,
+        flow_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<ExecutionRecord>, StorageError> {
+        let flow_id_str = flow_id.to_string();
+        let limit_i64 = limit as i64;
+
+        let rows: Vec<(String, String, String, String, chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>, Option<i64>, Option<String>, serde_json::Value)> =
+            sqlx::query_as(
+                r#"
+                SELECT id, flow_id, trace_id, status, started_at, completed_at, duration_ms, error, node_logs
+                FROM executions
+                WHERE flow_id = $1
+                ORDER BY started_at DESC
+                LIMIT $2
+                "#,
+            )
+            .bind(&flow_id_str)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let record = ExecutionRecord {
+                id: Uuid::parse_str(&row.0)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                flow_id: Uuid::parse_str(&row.1)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                trace_id: Uuid::parse_str(&row.2)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                status: row.3.clone(),
+                started_at: row.4,
+                completed_at: row.5,
+                duration_ms: row.6.map(|v| v as u64),
+                error: row.7.clone(),
+                node_logs: row.8.clone(),
+            };
+            records.push(record);
+        }
+
+        Ok(records)
+    }
 }
 
 #[async_trait::async_trait]
 impl FlowRepository for PgStorage {
-    async fn save_flow(&self, flow: &Flow) -> Result<(), StorageError> {
-        let id = flow.id.to_string();
+    async fn save_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow: &Flow,
+        created_by: Option<Uuid>,
+    ) -> Result<(), StorageError> {
         let data =
             serde_json::to_value(flow).map_err(|e| StorageError::Serialization(e.to_string()))?;
-        let status = flow.status.to_string();
 
-        sqlx::query(
+        // The conflict branch only fires for the same workspace, so an id that
+        // exists elsewhere is neither overwritten nor reassigned.
+        let result = sqlx::query(
             r#"
-            INSERT INTO flows (id, name, description, version, data, status, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+            INSERT INTO flows (id, name, description, version, data, status, user_id, workspace_id, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
             ON CONFLICT(id) DO UPDATE SET
                 name = EXCLUDED.name,
                 description = EXCLUDED.description,
@@ -62,213 +113,145 @@ impl FlowRepository for PgStorage {
                 data = EXCLUDED.data,
                 status = EXCLUDED.status,
                 updated_at = NOW()
+            WHERE flows.workspace_id = EXCLUDED.workspace_id
             "#,
         )
-        .bind(&id)
+        .bind(flow.id.to_string())
         .bind(&flow.name)
         .bind(&flow.description)
         .bind(&flow.version)
         .bind(&data)
-        .bind(&status)
+        .bind(flow.status.to_string())
+        .bind(created_by.map(|u| u.to_string()))
+        .bind(workspace_id.to_string())
         .bind(flow.created_at)
         .execute(&self.pool)
         .await?;
-
-        tracing::debug!(flow_id = %id, "Flow saved to PostgreSQL");
-        Ok(())
-    }
-
-    async fn get_flow(&self, id: Uuid) -> Result<Flow, StorageError> {
-        let id_str = id.to_string();
-
-        let row: (serde_json::Value,) = sqlx::query_as("SELECT data FROM flows WHERE id = $1")
-            .bind(&id_str)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(StorageError::FlowNotFound(id))?;
-
-        let flow: Flow = serde_json::from_value(row.0)
-            .map_err(|e| StorageError::Serialization(e.to_string()))?;
-
-        Ok(flow)
-    }
-
-    async fn list_flows(&self) -> Result<Vec<Flow>, StorageError> {
-        let rows: Vec<(serde_json::Value,)> =
-            sqlx::query_as("SELECT data FROM flows ORDER BY updated_at DESC")
-                .fetch_all(&self.pool)
-                .await?;
-
-        let mut flows = Vec::with_capacity(rows.len());
-        for (data,) in rows {
-            let flow: Flow = serde_json::from_value(data)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?;
-            flows.push(flow);
-        }
-
-        Ok(flows)
-    }
-
-    async fn delete_flow(&self, id: Uuid) -> Result<(), StorageError> {
-        let id_str = id.to_string();
-
-        let result = sqlx::query("DELETE FROM flows WHERE id = $1")
-            .bind(&id_str)
-            .execute(&self.pool)
-            .await?;
 
         if result.rows_affected() == 0 {
-            return Err(StorageError::FlowNotFound(id));
+            return Err(StorageError::FlowNotFound(flow.id));
         }
-
-        self.undeploy_flow(id).await?;
-
-        tracing::debug!(flow_id = %id, "Flow deleted from PostgreSQL");
         Ok(())
     }
 
-    async fn search_flows(&self, query: &str) -> Result<Vec<Flow>, StorageError> {
-        let pattern = format!("%{}%", query);
-
-        let rows: Vec<(serde_json::Value,)> =
-            sqlx::query_as("SELECT data FROM flows WHERE name ILIKE $1 ORDER BY updated_at DESC")
-                .bind(&pattern)
-                .fetch_all(&self.pool)
-                .await?;
-
-        let mut flows = Vec::with_capacity(rows.len());
-        for (data,) in rows {
-            let flow: Flow = serde_json::from_value(data)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?;
-            flows.push(flow);
-        }
-
-        Ok(flows)
-    }
-
-    async fn save_flow_with_user(&self, flow: &Flow, user_id: Uuid) -> Result<(), StorageError> {
-        let id = flow.id.to_string();
-        let user_id_str = user_id.to_string();
-        let data =
-            serde_json::to_value(flow).map_err(|e| StorageError::Serialization(e.to_string()))?;
-        let status = flow.status.to_string();
-
-        sqlx::query(
-            r#"
-            INSERT INTO flows (id, name, description, version, data, status, user_id, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-            ON CONFLICT(id) DO UPDATE SET
-                name = EXCLUDED.name,
-                description = EXCLUDED.description,
-                version = EXCLUDED.version,
-                data = EXCLUDED.data,
-                status = EXCLUDED.status,
-                updated_at = NOW()
-            "#,
-        )
-        .bind(&id)
-        .bind(&flow.name)
-        .bind(&flow.description)
-        .bind(&flow.version)
-        .bind(&data)
-        .bind(&status)
-        .bind(&user_id_str)
-        .bind(flow.created_at)
-        .execute(&self.pool)
-        .await?;
-
-        tracing::debug!(flow_id = %id, user_id = %user_id, "Flow saved with user");
-        Ok(())
-    }
-
-    async fn list_flows_by_user(&self, user_id: Uuid) -> Result<Vec<Flow>, StorageError> {
-        let user_id_str = user_id.to_string();
-
-        let rows: Vec<(serde_json::Value,)> =
-            sqlx::query_as("SELECT data FROM flows WHERE user_id = $1 ORDER BY updated_at DESC")
-                .bind(&user_id_str)
-                .fetch_all(&self.pool)
-                .await?;
-
-        let mut flows = Vec::with_capacity(rows.len());
-        for (data,) in rows {
-            let flow: Flow = serde_json::from_value(data)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?;
-            flows.push(flow);
-        }
-
-        Ok(flows)
-    }
-
-    async fn get_flow_for_user(&self, id: Uuid, user_id: Uuid) -> Result<Flow, StorageError> {
-        let id_str = id.to_string();
-        let user_id_str = user_id.to_string();
-
+    async fn get_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<Flow, StorageError> {
         let row: (serde_json::Value,) =
-            sqlx::query_as("SELECT data FROM flows WHERE id = $1 AND user_id = $2")
-                .bind(&id_str)
-                .bind(&user_id_str)
+            sqlx::query_as("SELECT data FROM flows WHERE id = $1 AND workspace_id = $2")
+                .bind(id.to_string())
+                .bind(workspace_id.to_string())
                 .fetch_optional(&self.pool)
                 .await?
                 .ok_or(StorageError::FlowNotFound(id))?;
 
-        let flow: Flow = serde_json::from_value(row.0)
-            .map_err(|e| StorageError::Serialization(e.to_string()))?;
-
-        Ok(flow)
+        serde_json::from_value(row.0).map_err(|e| StorageError::Serialization(e.to_string()))
     }
 
-    async fn delete_flow_for_user(&self, id: Uuid, user_id: Uuid) -> Result<(), StorageError> {
+    async fn list_flows_in_workspace(&self, workspace_id: Uuid) -> Result<Vec<Flow>, StorageError> {
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+            "SELECT data FROM flows WHERE workspace_id = $1 ORDER BY updated_at DESC",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        parse_flows(rows)
+    }
+
+    async fn delete_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<(), StorageError> {
         let id_str = id.to_string();
-        let user_id_str = user_id.to_string();
+        let mut tx = self.pool.begin().await?;
 
-        let result = sqlx::query("DELETE FROM flows WHERE id = $1 AND user_id = $2")
+        let bound: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM integration_bindings WHERE workspace_id = $1 AND flow_id = $2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(&id_str)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if bound.is_some() {
+            return Err(StorageError::Conflict(
+                "flow is retained by an integration binding".to_string(),
+            ));
+        }
+        let result = sqlx::query("DELETE FROM flows WHERE id = $1 AND workspace_id = $2")
             .bind(&id_str)
-            .bind(&user_id_str)
-            .execute(&self.pool)
+            .bind(workspace_id.to_string())
+            .execute(&mut *tx)
             .await?;
-
         if result.rows_affected() == 0 {
             return Err(StorageError::FlowNotFound(id));
         }
+        sqlx::query("DELETE FROM hook_routes WHERE flow_id = $1")
+            .bind(&id_str)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM flow_deployments WHERE flow_id = $1")
+            .bind(&id_str)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM deployment_revisions WHERE flow_id = $1 AND workspace_id = $2")
+            .bind(&id_str)
+            .bind(workspace_id.to_string())
+            .execute(&mut *tx)
+            .await?;
 
-        self.undeploy_flow(id).await?;
-
-        tracing::debug!(flow_id = %id, user_id = %user_id, "Flow deleted");
+        tx.commit().await?;
         Ok(())
     }
 
-    async fn get_flow_owner(&self, id: Uuid) -> Result<Option<Uuid>, StorageError> {
-        let id_str = id.to_string();
-
-        let row: (Option<String>,) = sqlx::query_as("SELECT user_id FROM flows WHERE id = $1")
-            .bind(&id_str)
+    async fn get_flow_workspace(&self, id: Uuid) -> Result<Uuid, StorageError> {
+        let row: (String,) = sqlx::query_as("SELECT workspace_id FROM flows WHERE id = $1")
+            .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
             .ok_or(StorageError::FlowNotFound(id))?;
-
-        match row.0 {
-            Some(uid) => Ok(Some(
-                Uuid::parse_str(&uid).map_err(|e| StorageError::Serialization(e.to_string()))?,
-            )),
-            None => Ok(None),
-        }
+        parse_uuid(&row.0)
     }
 
-    async fn deploy_flow(
+    async fn deploy_flow_in_workspace(
         &self,
+        workspace_id: Uuid,
         flow_id: Uuid,
-        user_id: Uuid,
+        deployed_by: Option<Uuid>,
         snapshot: &Flow,
         routes: &[HookRoute],
-    ) -> Result<(), StorageError> {
+    ) -> Result<Uuid, StorageError> {
         let flow_id_str = flow_id.to_string();
-        let user_id_str = user_id.to_string();
+        let workspace_str = workspace_id.to_string();
+        let user_id_str = deployed_by.map(|u| u.to_string());
         let snapshot_json = serde_json::to_value(snapshot)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
 
-        // Snapshot and routes change together or not at all.
+        // Snapshot and routes change together or not at all, so a hook can
+        // never match a route whose snapshot is missing or stale.
         let mut tx = self.pool.begin().await?;
+
+        let owned: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM flows WHERE id = $1 AND workspace_id = $2 FOR UPDATE")
+                .bind(&flow_id_str)
+                .bind(&workspace_str)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if owned.is_none() {
+            return Err(StorageError::FlowNotFound(flow_id));
+        }
+        let revision_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO deployment_revisions (revision_id, flow_id, workspace_id, snapshot, created_at) VALUES ($1, $2, $3, $4, NOW())",
+        )
+        .bind(revision_id.to_string())
+        .bind(&flow_id_str)
+        .bind(&workspace_str)
+        .bind(&snapshot_json)
+        .execute(&mut *tx)
+        .await?;
 
         sqlx::query("DELETE FROM hook_routes WHERE flow_id = $1")
             .bind(&flow_id_str)
@@ -276,25 +259,30 @@ impl FlowRepository for PgStorage {
             .await?;
 
         sqlx::query(
-            r#"INSERT INTO flow_deployments (flow_id, user_id, snapshot, deployed_at)
-               VALUES ($1, $2, $3, NOW())
+            r#"INSERT INTO flow_deployments (flow_id, workspace_id, user_id, snapshot, deployed_at, revision_id)
+               VALUES ($1, $2, $3, $4, NOW(), $5)
                ON CONFLICT(flow_id) DO UPDATE SET
+                   workspace_id = EXCLUDED.workspace_id,
                    user_id = EXCLUDED.user_id,
                    snapshot = EXCLUDED.snapshot,
-                   deployed_at = EXCLUDED.deployed_at"#,
+                   deployed_at = NOW(),
+                   revision_id = EXCLUDED.revision_id"#,
         )
         .bind(&flow_id_str)
+        .bind(&workspace_str)
         .bind(&user_id_str)
         .bind(&snapshot_json)
+        .bind(revision_id.to_string())
         .execute(&mut *tx)
         .await?;
 
         for route in routes {
             sqlx::query(
-                r#"INSERT INTO hook_routes (flow_id, user_id, method, path, node_id, node_type, created_at)
-                   VALUES ($1, $2, $3, $4, $5, $6, NOW())"#,
+                r#"INSERT INTO hook_routes (flow_id, workspace_id, user_id, method, path, node_id, node_type, created_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())"#,
             )
             .bind(&flow_id_str)
+            .bind(&workspace_str)
             .bind(&user_id_str)
             .bind(&route.method)
             .bind(&route.path)
@@ -305,17 +293,20 @@ impl FlowRepository for PgStorage {
         }
 
         tx.commit().await?;
-        Ok(())
+        Ok(revision_id)
     }
 
-    async fn find_hook_route(
+    async fn find_hook_route_scoped(
         &self,
         flow_id: Uuid,
         method: &str,
         path: &str,
-    ) -> Result<Option<HookMatch>, StorageError> {
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT user_id, node_id FROM hook_routes WHERE flow_id = $1 AND method = $2 AND path = $3",
+    ) -> Result<Option<WorkspaceHookMatch>, StorageError> {
+        let row: Option<(String, Option<String>, String)> = sqlx::query_as(
+            r#"SELECT r.workspace_id, r.user_id, r.node_id FROM hook_routes r
+               JOIN flow_deployments d ON d.flow_id = r.flow_id AND d.workspace_id = r.workspace_id AND d.revision_id IS NOT NULL
+               JOIN flows f ON f.id = r.flow_id AND f.workspace_id = r.workspace_id
+               WHERE r.flow_id = $1 AND r.method = $2 AND r.path = $3"#,
         )
         .bind(flow_id.to_string())
         .bind(method)
@@ -323,22 +314,31 @@ impl FlowRepository for PgStorage {
         .fetch_optional(&self.pool)
         .await?;
 
-        match row {
-            Some((uid, node_id)) => Ok(Some(HookMatch {
-                user_id: Uuid::parse_str(&uid)
-                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
+        row.map(|(ws, uid, node_id)| {
+            Ok(WorkspaceHookMatch {
+                workspace_id: parse_uuid(&ws)?,
+                user_id: uid.as_deref().map(parse_uuid).transpose()?,
                 node_id,
-            })),
-            None => Ok(None),
-        }
+            })
+        })
+        .transpose()
     }
 
-    async fn get_deployment(&self, flow_id: Uuid) -> Result<Option<Flow>, StorageError> {
-        let row: Option<(serde_json::Value,)> =
-            sqlx::query_as("SELECT snapshot FROM flow_deployments WHERE flow_id = $1")
-                .bind(flow_id.to_string())
-                .fetch_optional(&self.pool)
-                .await?;
+    async fn get_deployment_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+    ) -> Result<Option<Flow>, StorageError> {
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(
+            r#"SELECT r.snapshot FROM flow_deployments d
+               JOIN deployment_revisions r ON r.revision_id = d.revision_id AND r.flow_id = d.flow_id AND r.workspace_id = d.workspace_id
+               JOIN flows f ON f.id = d.flow_id AND f.workspace_id = d.workspace_id
+               WHERE d.flow_id = $1 AND d.workspace_id = $2 AND d.revision_id IS NOT NULL"#,
+        )
+        .bind(flow_id.to_string())
+        .bind(workspace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
 
         row.map(|(json,)| {
             serde_json::from_value(json).map_err(|e| StorageError::Serialization(e.to_string()))
@@ -346,19 +346,674 @@ impl FlowRepository for PgStorage {
         .transpose()
     }
 
-    async fn undeploy_flow(&self, flow_id: Uuid) -> Result<(), StorageError> {
+    async fn undeploy_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+    ) -> Result<(), StorageError> {
         let flow_id_str = flow_id.to_string();
         let mut tx = self.pool.begin().await?;
+        let owned: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM flows WHERE id = $1 AND workspace_id = $2 FOR UPDATE")
+                .bind(&flow_id_str)
+                .bind(workspace_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if owned.is_none() {
+            return Err(StorageError::FlowNotFound(flow_id));
+        }
         sqlx::query("DELETE FROM hook_routes WHERE flow_id = $1")
             .bind(&flow_id_str)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM flow_deployments WHERE flow_id = $1")
+        sqlx::query("UPDATE flow_deployments SET revision_id = NULL WHERE flow_id = $1")
             .bind(&flow_id_str)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+    async fn get_deployment_revision_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+        revision_id: Uuid,
+    ) -> Result<Option<Flow>, StorageError> {
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(
+            "SELECT snapshot FROM deployment_revisions WHERE revision_id = $1 AND flow_id = $2 AND workspace_id = $3",
+        )
+        .bind(revision_id.to_string())
+        .bind(flow_id.to_string())
+        .bind(workspace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(json,)| {
+            serde_json::from_value(json).map_err(|e| StorageError::Serialization(e.to_string()))
+        })
+        .transpose()
+    }
+
+    async fn create_integration_binding(
+        &self,
+        workspace_id: Uuid,
+        connector: &str,
+        external_account_id: &str,
+        source_kind: &str,
+        source_ref: &str,
+        flow_id: Uuid,
+        revision_id: Uuid,
+        binding_id: Uuid,
+        key_id: Uuid,
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let account_workspace: Option<(String,)> = sqlx::query_as(
+            "SELECT workspace_id FROM integration_accounts WHERE connector = $1 AND external_account_id = $2 FOR UPDATE",
+        )
+        .bind(connector)
+        .bind(external_account_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let workspace_account: Option<(String,)> = sqlx::query_as(
+            "SELECT external_account_id FROM integration_accounts WHERE connector = $1 AND workspace_id = $2 FOR UPDATE",
+        )
+        .bind(connector)
+        .bind(workspace_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        match (account_workspace, workspace_account) {
+            (Some((mapped_workspace,)), Some((mapped_account,)))
+                if mapped_workspace == workspace_id.to_string()
+                    && mapped_account == external_account_id => {}
+            (None, None) => {
+                sqlx::query("INSERT INTO integration_accounts (connector, external_account_id, workspace_id) VALUES ($1, $2, $3)")
+                    .bind(connector)
+                    .bind(external_account_id)
+                    .bind(workspace_id.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| conflict_or_db(e, "integration account already linked"))?;
+            }
+            _ => {
+                return Err(StorageError::Conflict(
+                    "connector account is already linked to another workspace".to_string(),
+                ))
+            }
+        }
+        sqlx::query(
+            "INSERT INTO integration_bindings (z8_binding_id, workspace_id, connector, external_account_id, source_kind, source_ref, flow_id, deployment_revision_id, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', NOW())",
+        )
+        .bind(binding_id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(connector)
+        .bind(external_account_id)
+        .bind(source_kind)
+        .bind(source_ref)
+        .bind(flow_id.to_string())
+        .bind(revision_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| conflict_or_db(e, "integration binding already exists or references a foreign revision"))?;
+        sqlx::query("INSERT INTO integration_keys (key_id, binding_id, state, created_at) VALUES ($1, $2, 'active', NOW())")
+            .bind(key_id.to_string())
+            .bind(binding_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| conflict_or_db(e, "integration key already exists"))?;
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn rotate_integration_binding_key(
+        &self,
+        workspace_id: Uuid,
+        connector: &str,
+        binding_id: Uuid,
+        new_key_id: Uuid,
+    ) -> Result<Uuid, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let status: Option<(String,)> = sqlx::query_as(
+            "SELECT status FROM integration_bindings WHERE workspace_id = $1 AND connector = $2 AND z8_binding_id = $3 FOR UPDATE",
+        )
+        .bind(workspace_id.to_string())
+        .bind(connector)
+        .bind(binding_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        match status {
+            None => return Err(StorageError::IntegrationBindingNotFound(binding_id)),
+            Some((status,)) if status != "active" => {
+                return Err(StorageError::Conflict(
+                    "integration binding is disabled".to_string(),
+                ))
+            }
+            _ => {}
+        }
+        let retiring: Option<(String,)> = sqlx::query_as(
+            "SELECT key_id FROM integration_keys WHERE binding_id = $1 AND state = 'retiring' FOR UPDATE",
+        )
+        .bind(binding_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if retiring.is_some() {
+            return Err(StorageError::Conflict(
+                "retire the existing integration key before rotating again".to_string(),
+            ));
+        }
+        let old_key: (String,) = sqlx::query_as(
+            "SELECT key_id FROM integration_keys WHERE binding_id = $1 AND state = 'active' FOR UPDATE",
+        )
+        .bind(binding_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StorageError::Conflict("integration binding has no active key".to_string()))?;
+        sqlx::query("UPDATE integration_keys SET state = 'retiring' WHERE key_id = $1")
+            .bind(&old_key.0)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO integration_keys (key_id, binding_id, state, created_at) VALUES ($1, $2, 'active', NOW())")
+            .bind(new_key_id.to_string())
+            .bind(binding_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| conflict_or_db(e, "integration key already exists"))?;
+        tx.commit().await?;
+        Uuid::parse_str(&old_key.0).map_err(|e| StorageError::Serialization(e.to_string()))
+    }
+    async fn retire_integration_binding_key(
+        &self,
+        workspace_id: Uuid,
+        connector: &str,
+        binding_id: Uuid,
+        key_id: Uuid,
+    ) -> Result<(), StorageError> {
+        let result = sqlx::query(
+            "UPDATE integration_keys SET state = 'disabled' WHERE key_id = $1 AND binding_id = $2 AND state IN ('retiring', 'disabled') AND binding_id IN (SELECT z8_binding_id FROM integration_bindings WHERE workspace_id = $3 AND connector = $4)",
+        )
+        .bind(key_id.to_string())
+        .bind(binding_id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(connector)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::IntegrationKeyNotFound(key_id));
+        }
+        Ok(())
+    }
+    async fn disable_integration_binding(
+        &self,
+        workspace_id: Uuid,
+        connector: &str,
+        binding_id: Uuid,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let exists: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM integration_bindings WHERE workspace_id = $1 AND connector = $2 AND z8_binding_id = $3 FOR UPDATE",
+        )
+        .bind(workspace_id.to_string())
+        .bind(connector)
+        .bind(binding_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if exists.is_none() {
+            return Err(StorageError::IntegrationBindingNotFound(binding_id));
+        }
+        let keys: Vec<(String,)> =
+            sqlx::query_as("SELECT key_id FROM integration_keys WHERE binding_id = $1")
+                .bind(binding_id.to_string())
+                .fetch_all(&mut *tx)
+                .await?;
+        sqlx::query("UPDATE integration_bindings SET status = 'disabled' WHERE z8_binding_id = $1")
+            .bind(binding_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE integration_keys SET state = 'disabled' WHERE binding_id = $1")
+            .bind(binding_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        keys.into_iter()
+            .map(|(id,)| {
+                Uuid::parse_str(&id).map_err(|e| StorageError::Serialization(e.to_string()))
+            })
+            .collect()
+    }
+    async fn integration_ingress_context(
+        &self,
+        binding_id: Uuid,
+        key_id: Uuid,
+    ) -> Result<Option<IntegrationIngressContext>, StorageError> {
+        let row: Option<(String, String, String, String, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT b.workspace_id, b.connector, b.external_account_id, b.source_kind, b.source_ref, b.flow_id, b.deployment_revision_id, k.state
+             FROM integration_bindings b
+             LEFT JOIN integration_keys k ON k.binding_id = b.z8_binding_id AND k.key_id = $2
+             WHERE b.z8_binding_id = $1 AND b.status = 'active'",
+        )
+        .bind(binding_id.to_string())
+        .bind(key_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(
+            |(workspace, connector, account, source_kind, source_ref, flow, revision, key)| {
+                Ok(IntegrationIngressContext {
+                    workspace_id: parse_uuid(&workspace)?,
+                    connector,
+                    external_account_id: account,
+                    source_kind,
+                    source_ref,
+                    flow_id: parse_uuid(&flow)?,
+                    revision_id: parse_uuid(&revision)?,
+                    key_state: key.as_deref().map(IntegrationKeyState::parse).transpose()?,
+                })
+            },
+        )
+        .transpose()
+    }
+    async fn record_integration_event(
+        &self,
+        binding_id: Uuid,
+        key_id: Uuid,
+        nonce: &str,
+        nonce_expires_at: chrono::DateTime<chrono::Utc>,
+        event_id: &str,
+        raw_body_sha256: &[u8],
+        event_source_kind: &str,
+        event_source_ref: &str,
+        event_body: &serde_json::Value,
+        run_id: Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+        max_pending: usize,
+    ) -> Result<IntegrationReceiptOutcome, StorageError> {
+        use IntegrationReceiptOutcome as O;
+        let binding = binding_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let workspace: Option<(String,)> = sqlx::query_as(
+            "SELECT workspace_id FROM integration_bindings WHERE z8_binding_id = $1",
+        )
+        .bind(&binding)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((workspace_id,)) = workspace else {
+            return Ok(O::BindingNotFound);
+        };
+        // Lock order: workspace (serializes capacity decisions), binding, key.
+        // NO KEY UPDATE does not block foreign-key checks on the workspace row.
+        sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(&workspace_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let current: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT source_kind, source_ref, deployment_revision_id, status FROM integration_bindings WHERE z8_binding_id = $1 FOR SHARE",
+        )
+        .bind(&binding)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((source_kind, source_ref, revision_id, status)) = current else {
+            return Ok(O::BindingNotFound);
+        };
+        if status != "active" {
+            return Ok(O::BindingNotFound);
+        }
+        let key: Option<(String,)> = sqlx::query_as(
+            "SELECT state FROM integration_keys WHERE key_id = $1 AND binding_id = $2 FOR SHARE",
+        )
+        .bind(key_id.to_string())
+        .bind(&binding)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if !matches!(&key, Some((state,)) if state == "active" || state == "retiring") {
+            return Ok(O::KeyUnavailable);
+        }
+        if source_kind != event_source_kind || source_ref != event_source_ref {
+            return Ok(O::SourceMismatch);
+        }
+        sqlx::query("DELETE FROM integration_nonces WHERE binding_id = $1 AND expires_at <= $2")
+            .bind(&binding)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO integration_nonces (binding_id, nonce, expires_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(&binding)
+        .bind(nonce)
+        .bind(nonce_expires_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted == 0 {
+            return Ok(O::NonceReplay);
+        }
+        let receipt: Option<(Vec<u8>, String)> = sqlx::query_as(
+            "SELECT raw_body_sha256, run_id FROM integration_receipts WHERE workspace_id = $1 AND binding_id = $2 AND event_id = $3",
+        )
+        .bind(&workspace_id)
+        .bind(&binding)
+        .bind(event_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((hash, existing)) = receipt {
+            let outcome = if hash == raw_body_sha256 {
+                O::Duplicate(parse_uuid(&existing)?)
+            } else {
+                O::Conflict
+            };
+            tx.commit().await?;
+            return Ok(outcome);
+        }
+        let (queued,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM integration_runs WHERE workspace_id = $1 AND status = 'queued'",
+        )
+        .bind(&workspace_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if usize::try_from(queued).unwrap_or(usize::MAX) >= max_pending {
+            return Ok(O::QueueFull);
+        }
+        sqlx::query(
+            "INSERT INTO integration_runs (run_id, workspace_id, binding_id, revision_id, event_body, status, created_at) VALUES ($1, $2, $3, $4, $5, 'queued', $6)",
+        )
+        .bind(run_id.to_string())
+        .bind(&workspace_id)
+        .bind(&binding)
+        .bind(&revision_id)
+        .bind(event_body)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO integration_receipts (workspace_id, binding_id, event_id, raw_body_sha256, run_id) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&workspace_id)
+        .bind(&binding)
+        .bind(event_id)
+        .bind(raw_body_sha256)
+        .bind(run_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(O::Queued(run_id))
+    }
+    async fn claim_integration_run(
+        &self,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<IntegrationRunClaim>, StorageError> {
+        let row: Option<(String, String, String, String, serde_json::Value)> = sqlx::query_as(
+            "UPDATE integration_runs
+             SET status = 'running', worker_id = $1, started_at = $2, lease_until = $3
+             WHERE status = 'queued' AND run_id = (
+                 SELECT run_id FROM integration_runs WHERE status = 'queued'
+                 ORDER BY created_at, run_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+             RETURNING run_id, workspace_id, binding_id, revision_id, event_body",
+        )
+        .bind(worker_id)
+        .bind(now)
+        .bind(lease_until)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((run, workspace, binding, revision, event_body)) = row else {
+            return Ok(None);
+        };
+        let (connector, source_kind, source_ref, flow_id): (String, String, String, String) =
+            sqlx::query_as(
+                "SELECT connector, source_kind, source_ref, flow_id FROM integration_bindings WHERE z8_binding_id = $1 AND workspace_id = $2",
+            )
+            .bind(&binding)
+            .bind(&workspace)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(Some(IntegrationRunClaim {
+            run_id: parse_uuid(&run)?,
+            workspace_id: parse_uuid(&workspace)?,
+            binding_id: parse_uuid(&binding)?,
+            connector,
+            source_kind,
+            source_ref,
+            flow_id: parse_uuid(&flow_id)?,
+            revision_id: parse_uuid(&revision)?,
+            event_body,
+        }))
+    }
+
+    async fn refresh_integration_run_lease(
+        &self,
+        run_id: Uuid,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        Ok(sqlx::query(
+            "UPDATE integration_runs SET lease_until = $4
+             WHERE run_id = $1 AND worker_id = $2 AND status = 'running' AND lease_until > $3",
+        )
+        .bind(run_id.to_string())
+        .bind(worker_id)
+        .bind(now)
+        .bind(lease_until)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    async fn complete_integration_run(
+        &self,
+        run_id: Uuid,
+        worker_id: &str,
+        status: IntegrationRunState,
+        finished_at: chrono::DateTime<chrono::Utc>,
+        error: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        if !matches!(
+            status,
+            IntegrationRunState::Completed | IntegrationRunState::Failed
+        ) {
+            return Ok(false);
+        }
+        Ok(sqlx::query(
+            "UPDATE integration_runs SET status = $3, finished_at = $4, error = $5
+             WHERE run_id = $1 AND worker_id = $2 AND status = 'running' AND lease_until > $6",
+        )
+        .bind(run_id.to_string())
+        .bind(worker_id)
+        .bind(status.as_str())
+        .bind(finished_at)
+        .bind(error)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    async fn recover_expired_integration_runs(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StorageError> {
+        Ok(sqlx::query(
+            "UPDATE integration_runs
+             SET status = 'indeterminate', finished_at = $1, error = 'lease expired while running'
+             WHERE status = 'running' AND (lease_until IS NULL OR lease_until <= $1)",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
+    async fn integration_run_status_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<Option<IntegrationRunStatus>, StorageError> {
+        type Row = (
+            String,
+            String,
+            String,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<String>,
+        );
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT binding_id, revision_id, status, started_at, finished_at, error
+             FROM integration_runs WHERE workspace_id = $1 AND run_id = $2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(run_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(
+            |(binding, revision, status, started_at, finished_at, error)| {
+                Ok(IntegrationRunStatus {
+                    run_id,
+                    binding_id: parse_uuid(&binding)?,
+                    revision_id: parse_uuid(&revision)?,
+                    status: IntegrationRunState::parse(&status)?,
+                    started_at,
+                    finished_at,
+                    error,
+                })
+            },
+        )
+        .transpose()
+    }
+}
+
+fn parse_uuid(s: &str) -> Result<Uuid, StorageError> {
+    Uuid::parse_str(s).map_err(|e| StorageError::Serialization(e.to_string()))
+}
+
+fn parse_flows(rows: Vec<(serde_json::Value,)>) -> Result<Vec<Flow>, StorageError> {
+    rows.into_iter()
+        .map(|(data,)| {
+            serde_json::from_value(data).map_err(|e| StorageError::Serialization(e.to_string()))
+        })
+        .collect()
+}
+
+#[async_trait::async_trait]
+impl WorkspaceRepository for PgStorage {
+    async fn create_workspace(
+        &self,
+        owner_id: Uuid,
+        name: &str,
+    ) -> Result<Workspace, StorageError> {
+        let id = Uuid::now_v7();
+        let now = chrono::Utc::now();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO workspaces (id, name, created_at) VALUES ($1, $2, $3)")
+            .bind(id.to_string())
+            .bind(name)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES ($1, $2, 'owner', $3)",
+        )
+        .bind(id.to_string())
+        .bind(owner_id.to_string())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Workspace {
+            id,
+            name: name.to_string(),
+            created_at: now,
+        })
+    }
+
+    async fn list_workspaces_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<WorkspaceMembership>, StorageError> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            r#"SELECT w.id, w.name, m.role FROM workspace_members m
+               JOIN workspaces w ON w.id = m.workspace_id
+               WHERE m.user_id = $1 ORDER BY w.created_at, w.id"#,
+        )
+        .bind(user_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|(id, name, role)| {
+                Ok(WorkspaceMembership {
+                    id: parse_uuid(&id)?,
+                    name,
+                    role: WorkspaceRole::parse(&role)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn get_workspace_role(
+        &self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<WorkspaceRole>, StorageError> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(user_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(r,)| WorkspaceRole::parse(&r)).transpose()
+    }
+
+    async fn add_workspace_member(
+        &self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+        role: WorkspaceRole,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(workspace_id.to_string())
+        .bind(user_id.to_string())
+        .bind(role.as_str())
+        .bind(chrono::Utc::now())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| conflict_or_db(e, "already a workspace member"))?;
+        Ok(())
+    }
+
+    async fn remove_workspace_member(
+        &self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(), StorageError> {
+        // The workspace row lock serializes concurrent removals, so the owner
+        // count seen by the delete is current.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(workspace_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        let result = sqlx::query(
+            r#"DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2
+               AND (role <> 'owner' OR (SELECT COUNT(*) FROM workspace_members
+                    WHERE workspace_id = $1 AND role = 'owner') > 1)"#,
+        )
+        .bind(workspace_id.to_string())
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if result.rows_affected() == 1 {
+            return Ok(());
+        }
+        match self.get_workspace_role(workspace_id, user_id).await? {
+            Some(_) => Err(StorageError::Conflict(
+                "cannot remove the final owner".to_string(),
+            )),
+            None => Err(StorageError::UserNotFound(user_id.to_string())),
+        }
     }
 }
 
@@ -431,142 +1086,270 @@ impl ExecutionRepository for PgStorage {
         Ok(result.rows_affected())
     }
 
-    async fn get_history(
+    async fn get_history_in_workspace(
         &self,
+        workspace_id: Uuid,
         flow_id: Uuid,
         limit: usize,
     ) -> Result<Vec<ExecutionRecord>, StorageError> {
-        let flow_id_str = flow_id.to_string();
-        let limit_i64 = limit as i64;
-
-        let rows: Vec<(String, String, String, String, chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>, Option<i64>, Option<String>, serde_json::Value)> =
-            sqlx::query_as(
-                r#"
-                SELECT id, flow_id, trace_id, status, started_at, completed_at, duration_ms, error, node_logs
-                FROM executions
-                WHERE flow_id = $1
-                ORDER BY started_at DESC
-                LIMIT $2
-                "#,
-            )
-            .bind(&flow_id_str)
-            .bind(limit_i64)
-            .fetch_all(&self.pool)
-            .await?;
-
-        let mut records = Vec::with_capacity(rows.len());
-        for row in rows {
-            let record = ExecutionRecord {
-                id: Uuid::parse_str(&row.0)
-                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
-                flow_id: Uuid::parse_str(&row.1)
-                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
-                trace_id: Uuid::parse_str(&row.2)
-                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
-                status: row.3.clone(),
-                started_at: row.4,
-                completed_at: row.5,
-                duration_ms: row.6.map(|v| v as u64),
-                error: row.7.clone(),
-                node_logs: row.8.clone(),
-            };
-            records.push(record);
+        if FlowRepository::get_flow_workspace(self, flow_id).await? != workspace_id {
+            return Err(StorageError::FlowNotFound(flow_id));
         }
-
-        Ok(records)
+        self.history_rows(flow_id, limit).await
     }
+}
+
+type UserRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    chrono::DateTime<chrono::Utc>,
+    chrono::DateTime<chrono::Utc>,
+);
+
+const USER_COLUMNS: &str =
+    "id, email, username, COALESCE(password_hash, ''), roles, created_at, updated_at";
+
+fn user_record(row: UserRow) -> Result<UserRecord, StorageError> {
+    Ok(UserRecord {
+        id: parse_uuid(&row.0)?,
+        email: row.1,
+        username: row.2,
+        password_hash: row.3,
+        roles: row
+            .4
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        created_at: row.5,
+        updated_at: row.6,
+    })
+}
+
+/// Inserts a user, their personal workspace and owner membership.
+/// `password_hash` is `None` for OIDC-only users.
+async fn insert_user_with_workspace(
+    tx: &mut sqlx::PgConnection,
+    user: &UserRecord,
+    password_hash: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let workspace_id = personal_workspace_id(user.id).to_string();
+    sqlx::query(
+        r#"INSERT INTO users (id, email, username, password_hash, roles, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
+    )
+    .bind(user.id.to_string())
+    .bind(&user.email)
+    .bind(&user.username)
+    .bind(password_hash)
+    .bind(user.roles.join(","))
+    .bind(user.created_at)
+    .bind(user.updated_at)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO workspaces (id, name, created_at) VALUES ($1, 'Personal', $2)")
+        .bind(&workspace_id)
+        .bind(user.created_at)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES ($1, $2, 'owner', $3)",
+    )
+    .bind(&workspace_id)
+    .bind(user.id.to_string())
+    .bind(user.created_at)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 #[async_trait::async_trait]
 impl UserRepository for PgStorage {
     async fn create_user(&self, user: &UserRecord) -> Result<(), StorageError> {
-        sqlx::query(
-            r#"INSERT INTO users (id, email, username, password_hash, roles, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
-        )
-        .bind(user.id.to_string())
-        .bind(&user.email)
-        .bind(&user.username)
-        .bind(&user.password_hash)
-        .bind(user.roles.join(","))
-        .bind(user.created_at)
-        .bind(user.updated_at)
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin().await?;
+        insert_user_with_workspace(&mut tx, user, Some(&user.password_hash)).await?;
+        tx.commit().await?;
 
-        tracing::debug!(user_id = %user.id, "User created in PostgreSQL");
+        tracing::debug!(user_id = %user.id, "User created in SQLite");
         Ok(())
     }
 
+    async fn create_oidc_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+        email: &str,
+    ) -> Result<UserRecord, StorageError> {
+        let now = chrono::Utc::now();
+        let user = UserRecord {
+            id: Uuid::now_v7(),
+            email: email.to_string(),
+            username: oidc_username(issuer, subject),
+            password_hash: String::new(),
+            roles: vec!["user".to_string()],
+            created_at: now,
+            updated_at: now,
+        };
+        let mut tx = self.pool.begin().await?;
+        insert_user_with_workspace(&mut tx, &user, None)
+            .await
+            .map_err(|e| conflict_or_db(e, "email or OIDC identity already exists"))?;
+        sqlx::query(
+            "INSERT INTO oidc_identities (issuer, subject, user_id, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .bind(user.id.to_string())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| conflict_or_db(e, "OIDC identity already linked"))?;
+        tx.commit().await?;
+        Ok(user)
+    }
+
+    async fn link_oidc_identity(
+        &self,
+        user_id: Uuid,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO oidc_identities (issuer, subject, user_id, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .bind(user_id.to_string())
+        .bind(chrono::Utc::now())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| conflict_or_db(e, "OIDC identity already linked"))?;
+        Ok(())
+    }
+
+    async fn get_user_by_oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<UserRecord>, StorageError> {
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT u.id, u.email, u.username, COALESCE(u.password_hash, ''), u.roles, u.created_at, u.updated_at \
+             FROM oidc_identities i JOIN users u ON u.id = i.user_id WHERE i.issuer = $1 AND i.subject = $2",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(user_record).transpose()
+    }
+    async fn create_oidc_attempt(
+        &self,
+        state_hash: &str,
+        nonce: &str,
+        pkce_verifier: &str,
+        link_user_id: Option<Uuid>,
+        return_to: &str,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM oidc_attempts WHERE expires_at <= $1")
+            .bind(chrono::Utc::now())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO oidc_attempts (state_hash, nonce, pkce_verifier, link_user_id, return_to, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(state_hash)
+        .bind(nonce)
+        .bind(pkce_verifier)
+        .bind(link_user_id.map(|id| id.to_string()))
+        .bind(return_to)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| conflict_or_db(e, "OIDC state already exists"))?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn consume_oidc_attempt(
+        &self,
+        state_hash: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::repository::OidcAttempt>, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String, String, Option<String>, String)> = sqlx::query_as(
+            "DELETE FROM oidc_attempts WHERE state_hash = $1 AND expires_at > $2 \
+             RETURNING nonce, pkce_verifier, link_user_id, return_to",
+        )
+        .bind(state_hash)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let attempt = row
+            .map(|(nonce, pkce_verifier, user_id, return_to)| -> Result<
+                crate::repository::OidcAttempt,
+                StorageError,
+            > {
+                Ok(crate::repository::OidcAttempt {
+                    nonce,
+                    pkce_verifier,
+                    link_user_id: user_id
+                        .map(|id| {
+                            Uuid::parse_str(&id).map_err(|e| {
+                                StorageError::Serialization(format!("invalid OIDC user id: {e}"))
+                            })
+                        })
+                        .transpose()?,
+                    return_to,
+                })
+            })
+            .transpose()?;
+        tx.commit().await?;
+        Ok(attempt)
+    }
+
     async fn get_user_by_id(&self, id: Uuid) -> Result<UserRecord, StorageError> {
-        let row: (String, String, String, String, String, chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
-            sqlx::query_as("SELECT id, email, username, password_hash, roles, created_at, updated_at FROM users WHERE id = $1")
+        let row: UserRow =
+            sqlx::query_as(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = $1"))
                 .bind(id.to_string())
                 .fetch_optional(&self.pool)
                 .await?
                 .ok_or(StorageError::UserNotFound(id.to_string()))?;
+        user_record(row)
+    }
 
-        Ok(UserRecord {
-            id: Uuid::parse_str(&row.0).map_err(|e| StorageError::Serialization(e.to_string()))?,
-            email: row.1,
-            username: row.2,
-            password_hash: row.3,
-            roles: row
-                .4
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            created_at: row.5,
-            updated_at: row.6,
-        })
+    async fn email_exists_case_insensitive(&self, email: &str) -> Result<bool, StorageError> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE LOWER(email) = LOWER($1))")
+            .bind(email)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(Into::into)
     }
 
     async fn get_user_by_email(&self, email: &str) -> Result<UserRecord, StorageError> {
-        let row: (String, String, String, String, String, chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
-            sqlx::query_as("SELECT id, email, username, password_hash, roles, created_at, updated_at FROM users WHERE email = $1")
-                .bind(email)
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or(StorageError::UserNotFound(email.to_string()))?;
-
-        Ok(UserRecord {
-            id: Uuid::parse_str(&row.0).map_err(|e| StorageError::Serialization(e.to_string()))?,
-            email: row.1,
-            username: row.2,
-            password_hash: row.3,
-            roles: row
-                .4
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            created_at: row.5,
-            updated_at: row.6,
-        })
+        let row: UserRow = sqlx::query_as(&format!(
+            "SELECT {USER_COLUMNS} FROM users WHERE email = $1"
+        ))
+        .bind(email)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StorageError::UserNotFound(email.to_string()))?;
+        user_record(row)
     }
 
     async fn get_user_by_username(&self, username: &str) -> Result<UserRecord, StorageError> {
-        let row: (String, String, String, String, String, chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
-            sqlx::query_as("SELECT id, email, username, password_hash, roles, created_at, updated_at FROM users WHERE username = $1")
-                .bind(username)
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or(StorageError::UserNotFound(username.to_string()))?;
-
-        Ok(UserRecord {
-            id: Uuid::parse_str(&row.0).map_err(|e| StorageError::Serialization(e.to_string()))?,
-            email: row.1,
-            username: row.2,
-            password_hash: row.3,
-            roles: row
-                .4
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            created_at: row.5,
-            updated_at: row.6,
-        })
+        let row: UserRow = sqlx::query_as(&format!(
+            "SELECT {USER_COLUMNS} FROM users WHERE username = $1"
+        ))
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StorageError::UserNotFound(username.to_string()))?;
+        user_record(row)
     }
 }

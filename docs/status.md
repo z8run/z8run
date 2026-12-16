@@ -1,0 +1,17 @@
+# Status
+
+## Now
+
+- z8run remains a standalone product. ADR 0001 covers identity; proposed ADR 0002 covers generic plugins and connectors. The roadmap targets future local-environment integrations; none are shipped.
+- Workspace tenancy and role-checked flow/vault authorization are implemented.
+- Local-password authentication remains available; optional OIDC sign-in and explicit account linking are implemented.
+- z8run implements immutable deployment bindings, generic signed durable connector ingress and run processing, and workspace-scoped run status.
+- [ADR 0001](decisions/0001-identity-oauth-oidc.md) (identity) and [ADR 0002](decisions/0002-generic-connectors-and-capability-plugins.md) (plugins and connectors) remain proposed and have not been accepted.
+
+- Existing databases at the pre-generic connector schema are not automatically converted and may need an explicit manual reset or migration. z8run does not delete database files or data automatically.
+
+## Log
+
+- 2026-12-10 — Added the z8run documentation and agent harness. Verified local links, source anchors, skill/symlink targets, and `.gitignore` rule text; no product behavior changed.
+- 2026-12-10 — Implemented workspace tenancy/authorization and optional OIDC login/linking (Stage 1).
+- 2026-12-11 — Added approval-pinned plugin capabilities and generic connector ingress on the z8run side. External integrations remain deployment-specific and are not claimed as shipped product features.

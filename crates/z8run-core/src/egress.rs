@@ -297,16 +297,12 @@ pub struct EgressClient {
 }
 
 impl EgressClient {
-    #[allow(clippy::disallowed_methods)] // the one sanctioned construction
     pub fn new(policy: EgressPolicy) -> Self {
         let policy = Arc::new(policy);
         let redirect_policy = Arc::clone(&policy);
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .dns_resolver(Arc::new(PolicyResolver {
-                policy: Arc::clone(&policy),
-            }))
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        Self::build(
+            policy,
+            reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() >= MAX_REDIRECTS {
                     return attempt.error("too many redirects");
                 }
@@ -314,7 +310,23 @@ impl EgressClient {
                     Ok(()) => attempt.follow(),
                     Err(e) => attempt.error(e),
                 }
-            }));
+            }),
+        )
+    }
+
+    /// HTTP client that never follows redirects.
+    pub fn new_no_redirects(policy: EgressPolicy) -> Self {
+        Self::build(Arc::new(policy), reqwest::redirect::Policy::none())
+    }
+
+    #[allow(clippy::disallowed_methods)] // the one sanctioned construction
+    fn build(policy: Arc<EgressPolicy>, redirects: reqwest::redirect::Policy) -> Self {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .dns_resolver(Arc::new(PolicyResolver {
+                policy: Arc::clone(&policy),
+            }))
+            .redirect(redirects);
         if policy.mode == EgressMode::Strict {
             // A proxy would resolve and connect on our behalf, out of reach of
             // the resolver above.
@@ -630,6 +642,25 @@ mod tests {
             .unwrap_err();
         assert!(err.is_redirect(), "{err:?}");
         assert!(format!("{err:?}").contains("169.254.169.254"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn no_redirect_client_returns_redirect_without_following() {
+        let port = serve(
+            "HTTP/1.1 302 Found\r\nlocation: http://169.254.169.254/latest/meta-data/\r\n\
+             content-length: 0\r\nconnection: close\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        let client = EgressClient::new_no_redirects(EgressPolicy::strict("127.0.0.1"));
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 302);
+        assert!(client.read_bytes(response).await.unwrap().is_empty());
     }
 
     #[tokio::test]

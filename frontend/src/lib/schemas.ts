@@ -10,11 +10,18 @@ import { z } from "zod";
 
 // ── Auth ─────────────────────────────────────────────────
 
+export const WorkspaceRoleSchema = z.enum(["owner", "editor", "viewer"]);
+export type WorkspaceRole = z.infer<typeof WorkspaceRoleSchema>;
+
 export const UserInfoSchema = z.looseObject({
   id: z.string(),
   email: z.string(),
   username: z.string(),
   roles: z.array(z.string()),
+  /** Signed workspace of the session. */
+  active_workspace_id: z.string(),
+  /** Live role in the active workspace; null once membership was removed. */
+  workspace_role: WorkspaceRoleSchema.nullable(),
 });
 export type UserInfo = z.infer<typeof UserInfoSchema>;
 
@@ -23,11 +30,28 @@ export type UserInfo = z.infer<typeof UserInfoSchema>;
 export const AuthResponseSchema = z.looseObject({ user: UserInfoSchema });
 export type AuthResponse = z.infer<typeof AuthResponseSchema>;
 
+export const AuthProvidersSchema = z.looseObject({
+  oidc_enabled: z.boolean(),
+});
+export type AuthProviders = z.infer<typeof AuthProvidersSchema>;
+
 /** Session probe: always 200, `user` is null when signed out. */
 export const SessionResponseSchema = z.looseObject({
   user: UserInfoSchema.nullable(),
 });
 export type SessionResponse = z.infer<typeof SessionResponseSchema>;
+
+export const WorkspaceSchema = z.looseObject({
+  id: z.string(),
+  name: z.string(),
+  role: WorkspaceRoleSchema,
+});
+export type Workspace = z.infer<typeof WorkspaceSchema>;
+
+export const WorkspaceListResponseSchema = z.looseObject({
+  workspaces: z.array(WorkspaceSchema),
+});
+export type WorkspaceListResponse = z.infer<typeof WorkspaceListResponseSchema>;
 
 // ── Flows ────────────────────────────────────────────────
 
@@ -93,6 +117,7 @@ export const StartFlowResponseSchema = z.looseObject({
   routes: z
     .array(z.object({ method: z.string(), path: z.string() }))
     .optional(),
+  deployment_revision_id: z.uuid().optional(),
 });
 export type StartFlowResponse = z.infer<typeof StartFlowResponseSchema>;
 

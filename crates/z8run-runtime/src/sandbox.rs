@@ -9,10 +9,12 @@
 //! The operator sets the maxima (`Z8_PLUGIN_MAX_MEMORY_MB`, `Z8_PLUGIN_FUEL`,
 //! `Z8_PLUGIN_TIMEOUT_MS`); a plugin manifest can only ask for less. Modules
 //! get no host imports, so they have no filesystem, network or clock access.
-
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
+use std::time::Instant;
 
+use crate::host::HostContext;
 use crate::manifest::PluginCapabilities;
 use crate::RuntimeError;
 use tracing::debug;
@@ -102,9 +104,12 @@ impl SandboxConfig {
     }
 }
 
-/// Per-store state: the resource limiter.
+/// Per-store call state and resource limiter.
 pub struct StoreState {
     limits: StoreLimits,
+    pub(crate) host: Option<Arc<HostContext>>,
+    pub(crate) deadline: Instant,
+    pub(crate) http_calls: u32,
 }
 
 /// Compiles plugins and creates bounded instances.
@@ -148,11 +153,15 @@ impl WasmSandbox {
     /// Compiles and instantiates a module.
     pub fn instantiate(&self, wasm_bytes: &[u8]) -> Result<WasmInstance, RuntimeError> {
         let module = self.compile(wasm_bytes)?;
-        self.instantiate_module(&module)
+        self.instantiate_module(&module, None)
     }
 
     /// Instantiates a compiled module under this sandbox's limits.
-    pub fn instantiate_module(&self, module: &Module) -> Result<WasmInstance, RuntimeError> {
+    pub fn instantiate_module(
+        &self,
+        module: &Module,
+        host: Option<Arc<HostContext>>,
+    ) -> Result<WasmInstance, RuntimeError> {
         let limits = StoreLimitsBuilder::new()
             .memory_size(usize::try_from(self.config.memory_limit).unwrap_or(usize::MAX))
             .memories(1)
@@ -163,7 +172,15 @@ impl WasmSandbox {
             // plugin can't spin on retries.
             .trap_on_grow_failure(true)
             .build();
-        let mut store = Store::new(&ENGINE, StoreState { limits });
+        let mut store = Store::new(
+            &ENGINE,
+            StoreState {
+                limits,
+                host: host.clone(),
+                deadline: Instant::now(),
+                http_calls: 0,
+            },
+        );
         store.limiter(|state| &mut state.limits);
 
         let ticks = (self.config.timeout.as_millis() / EPOCH_TICK.as_millis()).max(1) as u64;
@@ -173,11 +190,17 @@ impl WasmSandbox {
             memory: None,
             fuel: self.config.fuel_limit,
             deadline_ticks: ticks,
+            timeout: self.config.timeout,
         };
 
         // Start functions run during instantiation, so they get a budget too.
         instance.arm()?;
-        let linker: Linker<StoreState> = Linker::new(&ENGINE);
+        let mut linker: Linker<StoreState> = Linker::new(&ENGINE);
+        if host.is_some() {
+            linker
+                .func_wrap("z8", "http_fetch", crate::host::http_fetch)
+                .map_err(|e| RuntimeError::Instantiation(e.to_string()))?;
+        }
         let wasm = linker
             .instantiate(&mut instance.store, module)
             .map_err(|e| classify(e, "Failed to instantiate module"))?;
@@ -222,6 +245,7 @@ pub struct WasmInstance {
     memory: Option<Memory>,
     fuel: u64,
     deadline_ticks: u64,
+    timeout: Duration,
 }
 
 impl WasmInstance {
@@ -231,6 +255,9 @@ impl WasmInstance {
             .set_fuel(self.fuel)
             .map_err(|e| RuntimeError::Instantiation(format!("Failed to set fuel: {}", e)))?;
         self.store.set_epoch_deadline(self.deadline_ticks);
+        let state = self.store.data_mut();
+        state.deadline = Instant::now() + self.timeout;
+        state.http_calls = 0;
         Ok(())
     }
 
