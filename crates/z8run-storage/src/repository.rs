@@ -1,84 +1,404 @@
-//! Flow repository: CRUD operations on the database.
+//! Repository traits: flows, workspaces, executions and users.
 
 use uuid::Uuid;
 use z8run_core::flow::Flow;
 
 use crate::StorageError;
 
+/// Stable id of a user's personal workspace, created with the user.
+pub fn personal_workspace_id(user_id: Uuid) -> Uuid {
+    crate::migration::personal_workspace_for(&user_id.to_string())
+}
+
+/// Role of a user inside a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceRole {
+    Owner,
+    Editor,
+    Viewer,
+}
+
+impl WorkspaceRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Editor => "editor",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, StorageError> {
+        match s {
+            "owner" => Ok(Self::Owner),
+            "editor" => Ok(Self::Editor),
+            "viewer" => Ok(Self::Viewer),
+            other => Err(StorageError::Serialization(format!(
+                "unknown workspace role: {other}"
+            ))),
+        }
+    }
+}
+
+/// A workspace: the tenant boundary for flows, vault entries and hooks.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Workspace {
+    pub id: Uuid,
+    pub name: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A workspace a user belongs to, with the user's role in it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkspaceMembership {
+    pub id: Uuid,
+    pub name: String,
+    pub role: WorkspaceRole,
+}
+
+/// Workspace and membership persistence. Callers must authorize against
+/// `get_workspace_role` (live membership); the `*_in_workspace` methods trust
+/// the `workspace_id` they are given.
+#[async_trait::async_trait]
+pub trait WorkspaceRepository: Send + Sync {
+    /// Creates a workspace and its owner membership atomically.
+    async fn create_workspace(&self, owner_id: Uuid, name: &str)
+        -> Result<Workspace, StorageError>;
+
+    /// Lists the workspaces `user_id` is a member of.
+    async fn list_workspaces_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<WorkspaceMembership>, StorageError>;
+
+    /// The user's current role in a workspace, `None` when not a member.
+    async fn get_workspace_role(
+        &self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<WorkspaceRole>, StorageError>;
+
+    /// Adds a member. `Conflict` when already a member; fails when the
+    /// workspace or user does not exist.
+    async fn add_workspace_member(
+        &self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+        role: WorkspaceRole,
+    ) -> Result<(), StorageError>;
+
+    /// Removes a member. `Conflict` for the final owner, `UserNotFound` when
+    /// the user is not a member.
+    async fn remove_workspace_member(
+        &self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(), StorageError>;
+}
+
 /// Repository trait for flows.
 /// Implemented for both SQLite and PostgreSQL.
 #[async_trait::async_trait]
 pub trait FlowRepository: Send + Sync {
-    /// Saves a flow (creates or updates).
-    async fn save_flow(&self, flow: &Flow) -> Result<(), StorageError>;
-
-    /// Gets a flow by ID.
-    async fn get_flow(&self, id: Uuid) -> Result<Flow, StorageError>;
-
-    /// Lists all flows.
-    async fn list_flows(&self) -> Result<Vec<Flow>, StorageError>;
-
-    /// Deletes a flow by ID.
-    async fn delete_flow(&self, id: Uuid) -> Result<(), StorageError>;
-
-    /// Searches flows by name (partial match).
-    async fn search_flows(&self, query: &str) -> Result<Vec<Flow>, StorageError>;
-
-    /// Saves a flow with an owner user_id.
-    async fn save_flow_with_user(&self, flow: &Flow, user_id: Uuid) -> Result<(), StorageError>;
-
-    /// Lists flows belonging to a specific user.
-    async fn list_flows_by_user(&self, user_id: Uuid) -> Result<Vec<Flow>, StorageError>;
-
-    /// Gets a flow only if it belongs to the given user.
-    async fn get_flow_for_user(&self, id: Uuid, user_id: Uuid) -> Result<Flow, StorageError>;
-
-    /// Deletes a flow only if it belongs to the given user.
-    async fn delete_flow_for_user(&self, id: Uuid, user_id: Uuid) -> Result<(), StorageError>;
-
-    /// Returns the owner `user_id` of a flow.
-    ///
-    /// `Ok(None)` means the flow exists but has no recorded owner (legacy
-    /// rows); `Err(FlowNotFound)` means it does not exist. Used by the public
-    /// hook path to scope credential resolution to the flow's owner.
-    async fn get_flow_owner(&self, id: Uuid) -> Result<Option<Uuid>, StorageError>;
-
-    /// Deploys a flow: atomically replaces its immutable snapshot and its hook
-    /// routes.
-    ///
-    /// Hooks execute `snapshot`, never the live (editable) flow, so editing the
-    /// canvas cannot change what a published URL runs until the next deploy.
-    async fn deploy_flow(
+    /// Creates or updates a flow inside a workspace. An existing flow with
+    /// the same id in another workspace is never overwritten or reassigned
+    /// (`FlowNotFound`). `created_by` is attribution stored on insert only.
+    async fn save_flow_in_workspace(
         &self,
-        flow_id: Uuid,
-        user_id: Uuid,
-        snapshot: &Flow,
-        routes: &[HookRoute],
+        workspace_id: Uuid,
+        flow: &Flow,
+        created_by: Option<Uuid>,
     ) -> Result<(), StorageError>;
 
-    /// Finds a deployed hook route matching `flow_id` + `method` + `path`.
-    ///
-    /// Returns the owner and the trigger node bound to the route, or `None`
-    /// when the flow is not deployed for that method/path.
-    async fn find_hook_route(
+    /// Gets a flow only if it belongs to the workspace.
+    async fn get_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<Flow, StorageError>;
+
+    /// Lists the flows of a workspace.
+    async fn list_flows_in_workspace(&self, workspace_id: Uuid) -> Result<Vec<Flow>, StorageError>;
+
+    /// Deletes a flow and its deployment history when no retained binding references it.
+    async fn delete_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<(), StorageError>;
+
+    /// The workspace a flow belongs to (`FlowNotFound` when it does not exist).
+    async fn get_flow_workspace(&self, id: Uuid) -> Result<Uuid, StorageError>;
+
+    /// Deploys a flow by adding a new immutable revision and atomically switching
+    /// the current pointer and hook routes. `FlowNotFound` when the flow is not
+    /// in the workspace. `deployed_by` is attribution only.
+    async fn deploy_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+        deployed_by: Option<Uuid>,
+        snapshot: &Flow,
+        routes: &[HookRoute],
+    ) -> Result<Uuid, StorageError>;
+    /// Returns an immutable revision snapshot only when flow and revision belong to the workspace.
+    async fn get_deployment_revision_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+        revision_id: Uuid,
+    ) -> Result<Option<Flow>, StorageError>;
+
+    /// Links a connector account and source to a flow, then creates its first active key.
+    async fn create_integration_binding(
+        &self,
+        workspace_id: Uuid,
+        connector: &str,
+        external_account_id: &str,
+        source_kind: &str,
+        source_ref: &str,
+        flow_id: Uuid,
+        revision_id: Uuid,
+        binding_id: Uuid,
+        key_id: Uuid,
+    ) -> Result<(), StorageError>;
+
+    /// Marks the active key retiring and creates a new active key.
+    async fn rotate_integration_binding_key(
+        &self,
+        workspace_id: Uuid,
+        connector: &str,
+        binding_id: Uuid,
+        new_key_id: Uuid,
+    ) -> Result<Uuid, StorageError>;
+
+    /// Retires a retiring key. Returns an error when it is not an eligible old key.
+    async fn retire_integration_binding_key(
+        &self,
+        workspace_id: Uuid,
+        connector: &str,
+        binding_id: Uuid,
+        key_id: Uuid,
+    ) -> Result<(), StorageError>;
+
+    /// Disables a binding and every key, returning key ids for vault cleanup.
+    async fn disable_integration_binding(
+        &self,
+        workspace_id: Uuid,
+        connector: &str,
+        binding_id: Uuid,
+    ) -> Result<Vec<Uuid>, StorageError>;
+
+    /// Binding, source, revision and key state for an active ingress binding. `None` when unavailable.
+    async fn integration_ingress_context(
+        &self,
+        binding_id: Uuid,
+        key_id: Uuid,
+    ) -> Result<Option<IntegrationIngressContext>, StorageError>;
+
+    /// Revalidates binding, source and key, then consumes the nonce, deduplicates by event ID + raw hash, and queues the event atomically.
+    /// `QueueFull` rolls everything back, nonce included.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_integration_event(
+        &self,
+        binding_id: Uuid,
+        key_id: Uuid,
+        nonce: &str,
+        nonce_expires_at: chrono::DateTime<chrono::Utc>,
+        event_id: &str,
+        raw_body_sha256: &[u8],
+        event_source_kind: &str,
+        event_source_ref: &str,
+        event_body: &serde_json::Value,
+        run_id: Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+        max_pending: usize,
+    ) -> Result<IntegrationReceiptOutcome, StorageError>;
+
+    /// Atomically claims the oldest queued run (`queued` -> `running`).
+    async fn claim_integration_run(
+        &self,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<IntegrationRunClaim>, StorageError>;
+
+    /// Extends the lease of a run the worker still owns; `false` when it does not.
+    async fn refresh_integration_run_lease(
+        &self,
+        run_id: Uuid,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+
+    /// Finalizes a run as `Completed` or `Failed` while the worker owns an unexpired lease.
+    async fn complete_integration_run(
+        &self,
+        run_id: Uuid,
+        worker_id: &str,
+        status: IntegrationRunState,
+        finished_at: chrono::DateTime<chrono::Utc>,
+        error: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+
+    /// Marks expired `running` runs `indeterminate`; never requeues them.
+    async fn recover_expired_integration_runs(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StorageError>;
+
+    /// Run status (no event body) for a run of the workspace.
+    async fn integration_run_status_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<Option<IntegrationRunStatus>, StorageError>;
+
+    /// Finds a hook route for `flow_id` + `method` + `path`. A route only
+    /// matches when the route, the deployment and the parent flow all agree
+    /// on the workspace; its workspace is the flow's workspace.
+    async fn find_hook_route_scoped(
         &self,
         flow_id: Uuid,
         method: &str,
         path: &str,
-    ) -> Result<Option<HookMatch>, StorageError>;
+    ) -> Result<Option<WorkspaceHookMatch>, StorageError>;
 
-    /// Returns the deployed snapshot of a flow, if it is deployed.
-    async fn get_deployment(&self, flow_id: Uuid) -> Result<Option<Flow>, StorageError>;
+    /// The deployed snapshot of a flow of the workspace, if deployed.
+    async fn get_deployment_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+    ) -> Result<Option<Flow>, StorageError>;
 
-    /// Removes a flow's deployment snapshot and all of its hook routes.
-    async fn undeploy_flow(&self, flow_id: Uuid) -> Result<(), StorageError>;
+    /// Clears the current deployment and hook routes but retains immutable revisions.
+    async fn undeploy_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+    ) -> Result<(), StorageError>;
 }
 
-/// A matched hook route: who owns it and which trigger node it is bound to.
+/// State of an integration signing key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IntegrationKeyState {
+    Active,
+    Retiring,
+    Disabled,
+}
+
+impl IntegrationKeyState {
+    pub fn parse(s: &str) -> Result<Self, StorageError> {
+        match s {
+            "active" => Ok(Self::Active),
+            "retiring" => Ok(Self::Retiring),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(StorageError::Serialization(format!(
+                "unknown key state: {other}"
+            ))),
+        }
+    }
+}
+
+/// Trusted server-side facts about an ingress request's binding and key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HookMatch {
-    /// Owner of the deployed flow (scopes vault access).
-    pub user_id: Uuid,
+pub struct IntegrationIngressContext {
+    pub workspace_id: Uuid,
+    pub connector: String,
+    pub external_account_id: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub flow_id: Uuid,
+    pub revision_id: Uuid,
+    /// `None` when the key does not exist for this binding.
+    pub key_state: Option<IntegrationKeyState>,
+}
+
+/// Result of recording an authenticated event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrationReceiptOutcome {
+    Queued(Uuid),
+    Duplicate(Uuid),
+    Conflict,
+    NonceReplay,
+    QueueFull,
+    BindingNotFound,
+    KeyUnavailable,
+    SourceMismatch,
+}
+
+/// A queued integration run claimed by a worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntegrationRunClaim {
+    pub run_id: Uuid,
+    pub workspace_id: Uuid,
+    pub binding_id: Uuid,
+    pub connector: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    pub flow_id: Uuid,
+    pub revision_id: Uuid,
+    pub event_body: serde_json::Value,
+}
+
+/// Lifecycle of a connector run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IntegrationRunState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Indeterminate,
+}
+
+impl IntegrationRunState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, StorageError> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "indeterminate" => Ok(Self::Indeterminate),
+            other => Err(StorageError::Serialization(format!(
+                "unknown run state: {other}"
+            ))),
+        }
+    }
+}
+
+/// Public status of a connector run (never includes the event body).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IntegrationRunStatus {
+    pub run_id: Uuid,
+    pub binding_id: Uuid,
+    pub revision_id: Uuid,
+    pub status: IntegrationRunState,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub error: Option<String>,
+}
+
+/// A matched hook route: the flow's workspace and the trigger node it is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceHookMatch {
+    /// Workspace of the deployed flow; scopes vault access and execution.
+    pub workspace_id: Uuid,
+    /// Who deployed it. Attribution only, never authorization.
+    pub user_id: Option<Uuid>,
     /// Canvas id of the trigger node that declared the route.
     pub node_id: String,
 }
@@ -102,6 +422,8 @@ pub struct UserRecord {
     pub id: Uuid,
     pub email: String,
     pub username: String,
+    /// Empty for OIDC-only users (stored as `NULL`); an empty string is not a
+    /// valid password hash, so it can never verify.
     pub password_hash: String,
     pub roles: Vec<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -162,25 +484,84 @@ pub trait ExecutionRepository: Send + Sync {
         reason: &str,
     ) -> Result<u64, StorageError>;
 
-    /// Gets the execution history of a flow.
-    async fn get_history(
+    /// Gets the execution history of a flow of the workspace
+    /// (`FlowNotFound` when the flow is not in it).
+    async fn get_history_in_workspace(
         &self,
+        workspace_id: Uuid,
         flow_id: Uuid,
         limit: usize,
     ) -> Result<Vec<ExecutionRecord>, StorageError>;
 }
 
+/// A one-use authorization attempt. Secrets are intentionally not `Debug`.
+pub struct OidcAttempt {
+    pub nonce: String,
+    pub pkce_verifier: String,
+    pub link_user_id: Option<Uuid>,
+    pub return_to: String,
+}
+
 /// Repository trait for users.
 #[async_trait::async_trait]
 pub trait UserRepository: Send + Sync {
-    /// Creates a new user.
+    /// Registers a local user together with their personal workspace and
+    /// owner membership, atomically.
     async fn create_user(&self, user: &UserRecord) -> Result<(), StorageError>;
+
+    /// Creates an OIDC-only user (`NULL` password, username derived from the
+    /// identity), personal workspace, owner membership and the
+    /// `(issuer, subject)` identity atomically. `Conflict` when the email or
+    /// identity already exists: an email match never links implicitly.
+    async fn create_oidc_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+        email: &str,
+    ) -> Result<UserRecord, StorageError>;
+
+    /// Links an OIDC identity to an existing user. `Conflict` when the
+    /// identity is already linked (to anyone).
+    async fn link_oidc_identity(
+        &self,
+        user_id: Uuid,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(), StorageError>;
+
+    /// The user an OIDC identity is linked to, if any.
+    async fn get_user_by_oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<UserRecord>, StorageError>;
+
+    /// Stores a short-lived OIDC attempt, pruning expired attempts atomically.
+    async fn create_oidc_attempt(
+        &self,
+        state_hash: &str,
+        nonce: &str,
+        pkce_verifier: &str,
+        link_user_id: Option<Uuid>,
+        return_to: &str,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError>;
+
+    /// Atomically consumes a still-valid attempt so callback replay fails.
+    async fn consume_oidc_attempt(
+        &self,
+        state_hash: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<OidcAttempt>, StorageError>;
 
     /// Gets a user by ID.
     async fn get_user_by_id(&self, id: Uuid) -> Result<UserRecord, StorageError>;
 
     /// Gets a user by email.
     async fn get_user_by_email(&self, email: &str) -> Result<UserRecord, StorageError>;
+
+    /// Checks whether any stored email matches without regard to case.
+    async fn email_exists_case_insensitive(&self, email: &str) -> Result<bool, StorageError>;
 
     /// Gets a user by username.
     async fn get_user_by_username(&self, username: &str) -> Result<UserRecord, StorageError>;

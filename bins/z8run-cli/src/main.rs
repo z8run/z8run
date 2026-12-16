@@ -101,6 +101,14 @@ enum PluginAction {
     Install {
         /// Path to .wasm file or plugin directory with manifest.toml
         source: String,
+        /// Grant the capabilities the manifest requests (HTTP hosts, credentials, connector events)
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Review and pin an installed plugin after install or an update
+    Approve {
+        /// Plugin name (as shown in 'plugin list')
+        name: String,
     },
     /// Uninstall a plugin by name
     ///
@@ -287,6 +295,7 @@ fn mask_db_url(url: &str) -> String {
 type Backends = (
     Arc<dyn z8run_storage::repository::FlowRepository>,
     Arc<dyn z8run_storage::repository::UserRepository>,
+    Arc<dyn z8run_storage::repository::WorkspaceRepository>,
     Arc<dyn z8run_storage::repository::ExecutionRepository>,
     Arc<dyn z8run_storage::credential_vault::CredentialVault>,
 );
@@ -310,6 +319,14 @@ async fn cmd_serve(
     );
 
     tracing::info!(port, bind = %bind, data_dir, "Starting z8run server");
+
+    let oidc_config = z8run_api::oidc::OidcConfig::from_env()?;
+    let oidc_provider = match oidc_config {
+        Some(config) => Some(Arc::new(
+            z8run_api::oidc::OidcProvider::discover(config).await?,
+        )),
+        None => None,
+    };
 
     // Create data directory if it doesn't exist
     std::fs::create_dir_all(data_dir)?;
@@ -369,7 +386,9 @@ async fn cmd_serve(
         }
     }
 
-    let (storage, user_storage, executions, vault): Backends = if url.starts_with("postgres") {
+    let (storage, user_storage, workspaces, executions, vault): Backends = if url
+        .starts_with("postgres")
+    {
         tracing::info!(url = %mask_db_url(&url), "Connecting to PostgreSQL");
         let pg = z8run_storage::postgres::PgStorage::new(&url).await?;
         pg.migrate().await?;
@@ -382,6 +401,7 @@ async fn cmd_serve(
         (
             pg_arc.clone() as Arc<dyn z8run_storage::repository::FlowRepository>,
             pg_arc.clone() as Arc<dyn z8run_storage::repository::UserRepository>,
+            pg_arc.clone() as Arc<dyn z8run_storage::repository::WorkspaceRepository>,
             pg_arc as Arc<dyn z8run_storage::repository::ExecutionRepository>,
             vault_pg as Arc<dyn z8run_storage::credential_vault::CredentialVault>,
         )
@@ -398,6 +418,7 @@ async fn cmd_serve(
         (
             sqlite_arc.clone() as Arc<dyn z8run_storage::repository::FlowRepository>,
             sqlite_arc.clone() as Arc<dyn z8run_storage::repository::UserRepository>,
+            sqlite_arc.clone() as Arc<dyn z8run_storage::repository::WorkspaceRepository>,
             sqlite_arc as Arc<dyn z8run_storage::repository::ExecutionRepository>,
             vault_sqlite as Arc<dyn z8run_storage::credential_vault::CredentialVault>,
         )
@@ -423,14 +444,20 @@ async fn cmd_serve(
     }
 
     // Create application state
-    let state = Arc::new(z8run_api::state::AppState::new(
+    let app_state = z8run_api::state::AppState::new(
         storage,
         user_storage,
+        workspaces,
         executions,
         vault,
         jwt_secret,
         port,
-    ));
+    );
+    let app_state = match oidc_provider {
+        Some(provider) => app_state.with_oidc(provider),
+        None => app_state,
+    };
+    let state = Arc::new(app_state);
 
     // Register built-in node executors
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
@@ -447,11 +474,13 @@ async fn cmd_serve(
         Ok(registered) => {
             tracing::info!(plugins = registered.len(), "Plugins registered with engine");
             // The editor lists these in its node palette.
+            state.add_plugin_connectors(&registered);
             state.set_plugin_nodes(registered);
         }
         Err(e) => tracing::warn!(error = %e, "Plugin registration with engine failed"),
     }
 
+    let _integration_worker = z8run_api::integrations::spawn_worker(Arc::clone(&state));
     // Build router
     let app = z8run_api::build_router(state);
 
@@ -521,16 +550,24 @@ async fn cmd_plugin(action: PluginAction, data_dir: &str) -> anyhow::Result<()> 
                 }
             }
         }
-        PluginAction::Install { source } => {
+        PluginAction::Install { source, approve } => {
             let source_path = std::path::Path::new(&source);
             println!("Installing plugin from: {}", source);
             // Built-in node names can't be taken by a plugin.
             let engine = z8run_core::FlowEngine::new();
             z8run_core::nodes::register_builtin_nodes(&engine).await;
             let reserved = engine.registered_node_types().await;
-            match registry.install_local(source_path, &reserved).await {
+            match registry
+                .install_local(source_path, &reserved, approve)
+                .await
+            {
                 Ok(name) => {
                     println!("✓ Plugin '{}' installed successfully", name);
+                    if let Some(plugin) = registry.get(&name).await {
+                        if plugin.manifest.requests_capabilities() {
+                            println!("  Granted: {}", plugin.manifest.capability_summary());
+                        }
+                    }
                     println!("  Restart z8run to load it.");
                 }
                 Err(e) => {
@@ -539,6 +576,20 @@ async fn cmd_plugin(action: PluginAction, data_dir: &str) -> anyhow::Result<()> 
                 }
             }
         }
+        PluginAction::Approve { name } => match registry.approve_installed(&name).await {
+            Ok(manifest) => {
+                println!(
+                    "✓ Plugin '{}' approved ({})",
+                    manifest.name,
+                    manifest.capability_summary()
+                );
+                println!("  Restart z8run to load it.");
+            }
+            Err(e) => {
+                eprintln!("✗ Failed to approve plugin: {e}");
+                std::process::exit(1);
+            }
+        },
         PluginAction::Remove { name } => {
             registry.scan().await?;
             println!("Removing plugin: {}", name);

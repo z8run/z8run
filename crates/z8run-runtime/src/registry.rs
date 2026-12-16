@@ -3,6 +3,8 @@
 //! Manages loading, unloading, and discovery of WASM modules
 //! available for the flow engine.
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +16,34 @@ use crate::RuntimeError;
 
 /// Exports a module needs to work as a node.
 const REQUIRED_EXPORTS: &[&str] = &["memory", "z8_alloc", "z8_process"];
+const APPROVAL_FILE: &str = "approval.toml";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct PluginApproval {
+    manifest_sha256: String,
+    wasm_sha256: String,
+}
+
+/// Pins the manifest and module bytes for operator-approved plugin loading.
+pub fn write_approval(dir: &Path) -> Result<PluginManifest, RuntimeError> {
+    let manifest_bytes = std::fs::read(dir.join("manifest.toml"))
+        .map_err(|e| RuntimeError::Manifest(e.to_string()))?;
+    let manifest_content =
+        std::str::from_utf8(&manifest_bytes).map_err(|e| RuntimeError::Manifest(e.to_string()))?;
+    let manifest = PluginManifest::from_toml(manifest_content)
+        .map_err(|e| RuntimeError::Manifest(e.to_string()))?;
+    manifest.validate().map_err(RuntimeError::Manifest)?;
+    let wasm_bytes = std::fs::read(dir.join(&manifest.wasm_file))
+        .map_err(|e| RuntimeError::ModuleNotFound(format!("{}: {e}", manifest.wasm_file)))?;
+    let approval = PluginApproval {
+        manifest_sha256: hex::encode(Sha256::digest(&manifest_bytes)),
+        wasm_sha256: hex::encode(Sha256::digest(&wasm_bytes)),
+    };
+    let content = toml::to_string(&approval).map_err(|e| RuntimeError::Manifest(e.to_string()))?;
+    std::fs::write(dir.join(APPROVAL_FILE), content)
+        .map_err(|e| RuntimeError::Manifest(e.to_string()))?;
+    Ok(manifest)
+}
 
 /// Information about a registered plugin.
 #[derive(Debug, Clone)]
@@ -24,6 +54,8 @@ pub struct RegisteredPlugin {
     pub dir: PathBuf,
     /// Path to the WASM file.
     pub wasm_path: PathBuf,
+    /// SHA-256 of the approved WASM bytes.
+    pub wasm_sha256: String,
     /// Whether the module is preloaded in memory.
     pub preloaded: bool,
 }
@@ -90,11 +122,28 @@ impl PluginRegistry {
             .map_err(|e| RuntimeError::Manifest(e.to_string()))?;
         manifest.validate().map_err(RuntimeError::Manifest)?;
 
+        let approval_content = std::fs::read_to_string(dir.join(APPROVAL_FILE)).map_err(|_| {
+            RuntimeError::Manifest(format!(
+                "plugin '{}' is not approved; run `z8run plugin approve {}`",
+                manifest.name, manifest.name
+            ))
+        })?;
+        let approval: PluginApproval = toml::from_str(&approval_content).map_err(|_| {
+            RuntimeError::Manifest(format!(
+                "plugin '{}' is not approved; run `z8run plugin approve {}`",
+                manifest.name, manifest.name
+            ))
+        })?;
         let wasm_path = dir.join(&manifest.wasm_file);
-        if !wasm_path.exists() {
-            return Err(RuntimeError::ModuleNotFound(
-                wasm_path.display().to_string(),
-            ));
+        let wasm_bytes = std::fs::read(&wasm_path)
+            .map_err(|e| RuntimeError::ModuleNotFound(format!("{}: {e}", wasm_path.display())))?;
+        let manifest_sha256 = hex::encode(Sha256::digest(manifest_content.as_bytes()));
+        let wasm_sha256 = hex::encode(Sha256::digest(&wasm_bytes));
+        if approval.manifest_sha256 != manifest_sha256 || approval.wasm_sha256 != wasm_sha256 {
+            return Err(RuntimeError::Manifest(format!(
+                "plugin '{}' changed since it was approved; review it and run `z8run plugin approve {}`",
+                manifest.name, manifest.name
+            )));
         }
 
         let name = manifest.name.clone();
@@ -104,6 +153,7 @@ impl PluginRegistry {
                 manifest,
                 dir: dir.to_path_buf(),
                 wasm_path,
+                wasm_sha256,
                 preloaded: false,
             },
         );
@@ -144,6 +194,7 @@ impl PluginRegistry {
         &self,
         source: &Path,
         reserved: &[String],
+        approve: bool,
     ) -> Result<String, RuntimeError> {
         if !source.exists() {
             return Err(RuntimeError::ModuleNotFound(source.display().to_string()));
@@ -184,6 +235,13 @@ impl PluginRegistry {
             )));
         }
         check_module(&wasm_bytes)?;
+        if manifest.requests_capabilities() && !approve {
+            return Err(RuntimeError::Manifest(format!(
+                "plugin '{}' requests {}; re-run with --approve to grant them",
+                manifest.name,
+                manifest.capability_summary()
+            )));
+        }
 
         let dest = self.plugins_dir.join(&manifest.name);
         if dest.exists() {
@@ -206,7 +264,9 @@ impl PluginRegistry {
                 .to_toml()
                 .map_err(|e| RuntimeError::Manifest(e.to_string()))?;
             std::fs::write(dest.join("manifest.toml"), toml)
-                .map_err(|e| RuntimeError::Manifest(format!("Failed to write manifest: {}", e)))
+                .map_err(|e| RuntimeError::Manifest(format!("Failed to write manifest: {}", e)))?;
+            write_approval(&dest)?;
+            Ok(())
         })();
 
         match written {
@@ -216,6 +276,24 @@ impl PluginRegistry {
                 Err(e)
             }
         }
+    }
+
+    /// Approves the current manifest and module bytes for an installed plugin.
+    pub async fn approve_installed(&self, name: &str) -> Result<PluginManifest, RuntimeError> {
+        if !is_valid_plugin_name(name) {
+            return Err(RuntimeError::Manifest(format!(
+                "invalid plugin name '{name}'"
+            )));
+        }
+        let dir = self.plugins_dir.join(name);
+        if !dir.join("manifest.toml").is_file() {
+            return Err(RuntimeError::ModuleNotFound(format!(
+                "Plugin '{name}' is not installed"
+            )));
+        }
+        let manifest = write_approval(&dir)?;
+        self.register_from_dir(&dir).await?;
+        Ok(manifest)
     }
 
     /// Removes an installed plugin by name, deleting the directory it was
@@ -279,6 +357,8 @@ fn generated_manifest(name: &str, source: &Path) -> PluginManifest {
         inputs: vec![port("input")],
         outputs: vec![port("output")],
         capabilities: Default::default(),
+        credentials: Vec::new(),
+        events: Vec::new(),
         wasm_file: "plugin.wasm".to_string(),
         min_runtime_version: String::new(),
         config: serde_json::Value::Null,

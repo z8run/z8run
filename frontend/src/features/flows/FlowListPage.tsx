@@ -1,4 +1,7 @@
+import { authService } from "@/api/auth";
 import { flowsApi } from "@/api/flows";
+import { WorkspaceSelector } from "@/components/layout/WorkspaceSelector";
+import { canEdit, ssoErrorMessage } from "@/lib/returnTo";
 import { useAuthStore } from "@/stores/authStore";
 import { useFlowListStore } from "@/stores/flowListStore";
 import {
@@ -13,7 +16,7 @@ import {
   Upload,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 /** Badge colors per (last-execution) status. */
 const STATUS_BADGE: Record<string, string> = {
@@ -32,6 +35,7 @@ export function FlowListPage() {
     useFlowListStore();
   const { logout, user } = useAuthStore();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const [showCreate, setShowCreate] = useState(false);
   const [newName, setNewName] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -39,17 +43,37 @@ export function FlowListPage() {
     name: string;
   } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [oidcEnabled, setOidcEnabled] = useState(false);
+
+  const workspaceId = user?.active_workspace_id;
+  const editable = canEdit(user?.workspace_role);
+  const ssoError = ssoErrorMessage(searchParams.get("sso_error"));
+
+  // Refetch whenever the session's workspace changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: workspaceId is the trigger
+  useEffect(() => {
+    setShowCreate(false);
+    setDeleteTarget(null);
+    fetchFlows();
+  }, [fetchFlows, workspaceId]);
 
   useEffect(() => {
-    fetchFlows();
-  }, [fetchFlows]);
+    void authService
+      .providers()
+      .then(({ oidc_enabled }) => setOidcEnabled(oidc_enabled))
+      .catch(() => setOidcEnabled(false));
+  }, []);
 
   const handleCreate = async () => {
     if (!newName.trim()) return;
-    const id = await createFlow(newName.trim());
-    setShowCreate(false);
-    setNewName("");
-    navigate(`/flow/${id}`);
+    try {
+      const id = await createFlow(newName.trim());
+      setShowCreate(false);
+      setNewName("");
+      navigate(`/flow/${id}`);
+    } catch (err) {
+      useFlowListStore.setState({ error: String(err) });
+    }
   };
 
   const handleExport = async (
@@ -121,16 +145,29 @@ export function FlowListPage() {
             </div>
           </div>
           <div className="flex items-center gap-3">
+            <WorkspaceSelector />
             {user && (
               <span className="text-xs text-slate-500">{user.email}</span>
             )}
-            <Link
-              to="/vault"
-              className="p-2 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-lg transition-colors"
-              title="Credential Vault"
-            >
-              <Shield size={16} />
-            </Link>
+            {oidcEnabled && user && (
+              <form action="/auth/oidc/link" method="post">
+                <button
+                  type="submit"
+                  className="min-h-11 rounded-lg px-3 text-xs font-medium text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-z8-500"
+                >
+                  Link SSO
+                </button>
+              </form>
+            )}
+            {editable && (
+              <Link
+                to="/vault"
+                className="p-2 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-lg transition-colors"
+                title="Credential Vault"
+              >
+                <Shield size={16} />
+              </Link>
+            )}
             <button
               type="button"
               onClick={logout}
@@ -142,8 +179,10 @@ export function FlowListPage() {
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
+              disabled={!editable}
               className="flex items-center gap-2 px-3 py-2 text-slate-300 hover:bg-slate-800
-                text-sm rounded-lg transition-colors border border-slate-700"
+                text-sm rounded-lg transition-colors border border-slate-700
+                disabled:opacity-50 disabled:cursor-not-allowed"
               title="Import flow from JSON"
             >
               <Upload size={14} />
@@ -152,8 +191,10 @@ export function FlowListPage() {
             <button
               type="button"
               onClick={() => setShowCreate(true)}
+              disabled={!editable}
               className="flex items-center gap-2 px-4 py-2 bg-z8-600 hover:bg-z8-700
-                text-white text-sm font-medium rounded-lg transition-colors"
+                text-white text-sm font-medium rounded-lg transition-colors
+                disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Plus size={16} />
               New Flow
@@ -164,8 +205,16 @@ export function FlowListPage() {
 
       {/* Content */}
       <div className="max-w-5xl mx-auto px-6 py-8">
+        {ssoError && (
+          <div
+            role="alert"
+            className="mb-4 rounded-lg border border-red-900/50 bg-red-900/20 px-4 py-3 text-sm text-red-400"
+          >
+            {ssoError}
+          </div>
+        )}
         {/* Create dialog */}
-        {showCreate && (
+        {showCreate && editable && (
           <div className="mb-6 bg-slate-900 border border-slate-700 rounded-lg p-4">
             <h3 className="text-sm font-medium text-slate-200 mb-3">
               Create New Flow
@@ -221,16 +270,20 @@ export function FlowListPage() {
               <button
                 type="button"
                 onClick={() => setShowCreate(true)}
+                disabled={!editable}
                 className="px-4 py-2 bg-z8-600 hover:bg-z8-700 text-white text-sm
-                  font-medium rounded-lg transition-colors"
+                  font-medium rounded-lg transition-colors
+                  disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Create Flow
               </button>
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
+                disabled={!editable}
                 className="flex items-center gap-2 px-4 py-2 text-slate-300 hover:bg-slate-800
-                  text-sm rounded-lg transition-colors border border-slate-700"
+                  text-sm rounded-lg transition-colors border border-slate-700
+                  disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Upload size={14} />
                 Import
@@ -293,12 +346,14 @@ export function FlowListPage() {
                     </button>
                     <button
                       type="button"
+                      disabled={!editable}
+                      aria-label={`Delete flow ${flow.name}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         setDeleteTarget({ id: flow.id, name: flow.name });
                       }}
                       className="p-1.5 hover:bg-red-900/30 rounded transition-colors opacity-0
-                        group-hover:opacity-100"
+                        group-hover:opacity-100 focus:opacity-100 disabled:hidden"
                     >
                       <Trash2 size={14} className="text-red-400" />
                     </button>

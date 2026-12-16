@@ -3,13 +3,21 @@ import { RegisterPage } from "@/features/auth/RegisterPage";
 import { EditorPage } from "@/features/editor/EditorPage";
 import { FlowListPage } from "@/features/flows/FlowListPage";
 import { VaultPage } from "@/features/vault/VaultPage";
+import { loginUrl } from "@/lib/returnTo";
 import { useAuthStore } from "@/stores/authStore";
 import { useEffect } from "react";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import {
+  BrowserRouter,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+} from "react-router-dom";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const user = useAuthStore((s) => s.user);
   const initialized = useAuthStore((s) => s.initialized);
+  const location = useLocation();
   // Wait for the initial session check before deciding.
   if (!initialized) {
     return (
@@ -18,7 +26,7 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
       </div>
     );
   }
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) return <Navigate to={loginUrl(location.pathname)} replace />;
   return <>{children}</>;
 }
 

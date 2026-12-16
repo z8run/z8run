@@ -2,26 +2,29 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
+use rand::rngs::OsRng;
+use rand::RngCore;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::auth::Claims;
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::workspace::WorkspaceContext;
 use tracing::{error, info, warn};
 use z8run_core::flow::{Edge, Flow};
 use z8run_core::message::FlowMessage;
 use z8run_core::node::{Node, PortType};
 use z8run_storage::credential_vault::CredentialVault;
-use z8run_storage::repository::HookRoute;
+use z8run_storage::repository::{HookRoute, WorkspaceRole};
 
-/// Mounts the REST API routes (protected by JWT).
+/// Mounts the workspace-scoped REST API routes (flows, vault). Mounted behind
+/// the JWT and live workspace-membership middlewares.
 pub fn api_routes() -> Router<Arc<AppState>> {
     Router::new()
         // Flows
@@ -35,14 +38,34 @@ pub fn api_routes() -> Router<Arc<AppState>> {
         .route("/flows/{id}/export", get(export_flow))
         .route("/flows/{id}/executions", get(get_executions))
         .route("/flows/import", post(import_flow))
-        // Plugin nodes for the editor palette
-        .route("/plugins", get(list_plugins))
         // Vault
         .route("/vault", get(list_credentials).post(store_credential))
+        .route(
+            "/integrations/connectors/{connector}/bindings",
+            post(create_integration_binding),
+        )
+        .route(
+            "/integrations/connectors/{connector}/bindings/{id}/rotate",
+            post(rotate_integration_binding_key),
+        )
+        .route(
+            "/integrations/connectors/{connector}/bindings/{id}/keys/{key_id}",
+            delete(retire_integration_binding_key),
+        )
+        .route(
+            "/integrations/connectors/{connector}/bindings/{id}",
+            delete(disable_integration_binding),
+        )
         .route(
             "/vault/{key}",
             get(get_credential).delete(delete_credential),
         )
+}
+
+/// Mounts routes that only need a user session (no active-workspace data).
+pub fn user_routes() -> Router<Arc<AppState>> {
+    // Plugin nodes for the editor palette
+    Router::new().route("/plugins", get(list_plugins))
 }
 
 /// Mounts public API routes (no authentication required).
@@ -105,7 +128,7 @@ async fn list_plugins(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
     };
     let mut plugins = state.plugin_nodes();
     plugins.sort_by(|a, b| a.name.cmp(&b.name));
-    let plugins: Vec<serde_json::Value> = plugins
+    let mut plugins: Vec<serde_json::Value> = plugins
         .iter()
         .map(|m| {
             serde_json::json!({
@@ -121,6 +144,7 @@ async fn list_plugins(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
             })
         })
         .collect();
+    plugins.sort_by(|a, b| a["type"].as_str().cmp(&b["type"].as_str()));
     Json(serde_json::json!({ "plugins": plugins }))
 }
 
@@ -138,11 +162,11 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
 /// GET /api/v1/flows
 async fn list_flows(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let flows = state
         .storage
-        .list_flows_by_user(claims.sub)
+        .list_flows_in_workspace(ctx.workspace_id)
         .await
         .map_err(ApiError::from)?;
 
@@ -168,7 +192,7 @@ async fn list_flows(
         // falling back to the flow's stored status when it has never run.
         let last_run = state
             .executions
-            .get_history(f.id, 1)
+            .get_history_in_workspace(ctx.workspace_id, f.id, 1)
             .await
             .ok()
             .and_then(|v| v.into_iter().next());
@@ -199,9 +223,10 @@ async fn list_flows(
 /// POST /api/v1/flows
 async fn create_flow(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    ctx.require_editor()?;
     let name = payload["name"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Field 'name' is required"))?;
@@ -211,10 +236,10 @@ async fn create_flow(
     let mut flow = Flow::new(name);
     flow.description = description.to_string();
 
-    // Persist to database with user ownership
+    // Persist to the active workspace (the creator is attribution only)
     state
         .storage
-        .save_flow_with_user(&flow, claims.sub)
+        .save_flow_in_workspace(ctx.workspace_id, &flow, Some(ctx.user_id))
         .await
         .map_err(ApiError::from)?;
 
@@ -295,17 +320,18 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
 /// PUT /api/v1/flows/:id - Update flow with canvas state (nodes, edges, metadata)
 async fn update_flow(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(id): Path<Uuid>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    ctx.require_editor()?;
     // Reject structurally malformed canvas data with actionable errors (FUNC-009)
     validate_canvas(&payload)?;
 
-    // Load existing flow (only if owned by user)
+    // Load existing flow (only if it belongs to the active workspace)
     let mut flow = state
         .storage
-        .get_flow_for_user(id, claims.sub)
+        .get_flow_in_workspace(ctx.workspace_id, id)
         .await
         .map_err(ApiError::from)?;
 
@@ -345,7 +371,7 @@ async fn update_flow(
     // Persist
     state
         .storage
-        .save_flow(&flow)
+        .save_flow_in_workspace(ctx.workspace_id, &flow, Some(ctx.user_id))
         .await
         .map_err(ApiError::from)?;
 
@@ -360,12 +386,12 @@ async fn update_flow(
 /// GET /api/v1/flows/:id
 async fn get_flow(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let flow = state
         .storage
-        .get_flow_for_user(id, claims.sub)
+        .get_flow_in_workspace(ctx.workspace_id, id)
         .await
         .map_err(ApiError::from)?;
 
@@ -393,7 +419,7 @@ async fn get_flow(
     // them (a deployed hook flow is idle between requests, not "running").
     let deployed = state
         .storage
-        .get_deployment(id)
+        .get_deployment_in_workspace(ctx.workspace_id, id)
         .await
         .map_err(ApiError::from)?
         .is_some();
@@ -419,12 +445,13 @@ async fn get_flow(
 /// DELETE /api/v1/flows/:id
 async fn delete_flow(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    ctx.require_editor()?;
     state
         .storage
-        .delete_flow_for_user(id, claims.sub)
+        .delete_flow_in_workspace(ctx.workspace_id, id)
         .await
         .map_err(ApiError::from)?;
     state.hook_limits.release(id);
@@ -437,18 +464,24 @@ async fn delete_flow(
 /// POST /api/v1/flows/:id/start
 async fn start_flow(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    ctx.require_editor()?;
     let stored_flow = state
         .storage
-        .get_flow_for_user(id, claims.sub)
+        .get_flow_in_workspace(ctx.workspace_id, id)
         .await
         .map_err(ApiError::from)?;
 
     // Build an executable Flow from canvas state (returns id_map for frontend feedback)
-    let (exec_flow, id_map) =
-        canvas_to_flow(&stored_flow, claims.sub, state.vault.as_ref()).await?;
+    let (exec_flow, id_map) = canvas_to_flow(
+        &stored_flow,
+        ctx.workspace_id,
+        state.vault.as_ref(),
+        &state.plugin_nodes(),
+    )
+    .await?;
 
     info!(
         flow_id = %id,
@@ -473,9 +506,15 @@ async fn start_flow(
         // Persist an immutable snapshot plus the exact routes bound to their
         // trigger nodes. Hooks run this snapshot, so later canvas edits don't
         // change what a published URL executes until the next deploy (A-05).
-        state
+        let deployment_revision_id = state
             .storage
-            .deploy_flow(id, claims.sub, &stored_flow, &hook_routes)
+            .deploy_flow_in_workspace(
+                ctx.workspace_id,
+                id,
+                Some(ctx.user_id),
+                &stored_flow,
+                &hook_routes,
+            )
             .await
             .map_err(ApiError::from)?;
 
@@ -486,6 +525,7 @@ async fn start_flow(
             "status": "deployed",
             "node_map": node_map,
             "routes": registered_routes,
+            "deployment_revision_id": deployment_revision_id.to_string(),
         })))
     } else {
         // No input nodes - execute immediately (manual/cron flow). If an
@@ -493,7 +533,7 @@ async fn start_flow(
         // otherwise its old URLs would stay live after the triggers were removed.
         state
             .storage
-            .undeploy_flow(id)
+            .undeploy_flow_in_workspace(ctx.workspace_id, id)
             .await
             .map_err(ApiError::from)?;
         state.hook_limits.release(id);
@@ -535,7 +575,7 @@ fn normalize_hook_path(path: &str) -> String {
 /// request is later authorized and executed against that node only (A-01).
 /// Two triggers declaring the same method + path would make the route
 /// ambiguous, so the deploy is rejected instead of picking one silently.
-fn collect_hook_routes(stored: &Flow) -> Result<Vec<HookRoute>, ApiError> {
+pub(crate) fn collect_hook_routes(stored: &Flow) -> Result<Vec<HookRoute>, ApiError> {
     let mut routes: Vec<HookRoute> = Vec::new();
 
     let canvas_nodes = match stored
@@ -604,46 +644,128 @@ fn hook_route_urls(routes: &[HookRoute], flow_id: Uuid) -> Vec<serde_json::Value
 /// from the credential vault. Other values pass through unchanged.
 async fn resolve_vault_refs(
     value: serde_json::Value,
-    user_id: Uuid,
+    workspace_id: Uuid,
     vault: &dyn CredentialVault,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, ApiError> {
     match value {
-        serde_json::Value::String(ref s) if s.starts_with("vault:") => {
-            let key = &s[6..]; // strip "vault:" prefix
-            match vault.retrieve(user_id, key).await {
-                Ok(secret) => serde_json::Value::String(secret),
+        serde_json::Value::String(s) if s.starts_with("vault:") => {
+            let key = &s[6..];
+            if key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX) {
+                return Err(ApiError::bad_request("Reserved vault reference"));
+            }
+            match vault.retrieve_in_workspace(workspace_id, key).await {
+                Ok(secret) => Ok(serde_json::Value::String(secret)),
                 Err(e) => {
                     warn!(vault_key = key, error = %e, "Failed to resolve vault reference");
-                    // Return the original reference so the node can report a clear error
-                    value
+                    Ok(serde_json::Value::String(s))
                 }
             }
         }
         serde_json::Value::Object(map) => {
             let mut resolved = serde_json::Map::new();
             for (k, v) in map {
-                resolved.insert(k, Box::pin(resolve_vault_refs(v, user_id, vault)).await);
+                resolved.insert(
+                    k,
+                    Box::pin(resolve_vault_refs(v, workspace_id, vault)).await?,
+                );
             }
-            serde_json::Value::Object(resolved)
+            Ok(serde_json::Value::Object(resolved))
         }
-        serde_json::Value::Array(arr) => {
-            let mut resolved = Vec::with_capacity(arr.len());
-            for v in arr {
-                resolved.push(Box::pin(resolve_vault_refs(v, user_id, vault)).await);
+        serde_json::Value::Array(values) => {
+            let mut resolved = Vec::with_capacity(values.len());
+            for value in values {
+                resolved.push(Box::pin(resolve_vault_refs(value, workspace_id, vault)).await?);
             }
-            serde_json::Value::Array(resolved)
+            Ok(serde_json::Value::Array(resolved))
         }
-        // Numbers, bools, null - pass through
-        other => other,
+        other => Ok(other),
     }
+}
+
+async fn plugin_node_config(
+    config: serde_json::Value,
+    manifest: &z8run_runtime::PluginManifest,
+    workspace_id: Uuid,
+    vault: &dyn CredentialVault,
+) -> Result<serde_json::Value, ApiError> {
+    fn contains_vault_reference(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(value) => value.starts_with("vault:"),
+            serde_json::Value::Array(values) => values.iter().any(contains_vault_reference),
+            serde_json::Value::Object(values) => values.values().any(contains_vault_reference),
+            _ => false,
+        }
+    }
+
+    let mut config = match config {
+        serde_json::Value::Null => serde_json::json!({}),
+        serde_json::Value::Object(_) => config,
+        _ => {
+            return Err(ApiError::bad_request(
+                "Plugin node config must be an object",
+            ))
+        }
+    };
+    let object = config.as_object_mut().expect("config is an object");
+    if object.contains_key("__credentials") {
+        return Err(ApiError::bad_request(
+            "Reserved plugin config key '__credentials'",
+        ));
+    }
+    let credentials = object
+        .remove("credentials")
+        .unwrap_or_else(|| serde_json::json!({}));
+    let credentials = credentials
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("'credentials' must be an object"))?;
+    if contains_vault_reference(&config) {
+        return Err(ApiError::bad_request(
+            "Plugin nodes may use vault secrets only through declared credentials",
+        ));
+    }
+
+    let mut bound = serde_json::Map::new();
+    for (name, value) in credentials {
+        if !manifest
+            .credentials
+            .iter()
+            .any(|credential| credential.name == *name)
+        {
+            return Err(ApiError::bad_request(format!(
+                "Unknown plugin credential '{name}'"
+            )));
+        }
+        let Some(reference) = value.as_str().filter(|value| value.starts_with("vault:")) else {
+            return Err(ApiError::bad_request(format!(
+                "Credential '{name}' must be a vault reference"
+            )));
+        };
+        let key = &reference[6..];
+        if key.starts_with("__integrations/") {
+            return Err(ApiError::bad_request("Reserved vault reference"));
+        }
+        let secret = vault
+            .retrieve_in_workspace(workspace_id, key)
+            .await
+            .map_err(|_| ApiError::bad_request(format!("Credential '{name}' is unavailable")))?;
+        bound.insert(name.clone(), serde_json::Value::String(secret));
+    }
+    if !bound.is_empty() {
+        config.as_object_mut().expect("config is an object").insert(
+            "__credentials".to_string(),
+            serde_json::Value::Object(bound),
+        );
+    }
+    Ok(config)
 }
 
 /// Converts the frontend canvas state (stored in metadata) into
 /// an executable core Flow with proper Nodes and Edges.
-async fn canvas_to_flow(
+pub(crate) async fn canvas_to_flow(
     stored: &Flow,
-    user_id: Uuid,
+    workspace_id: Uuid,
     vault: &dyn CredentialVault,
+    plugins: &[z8run_runtime::PluginManifest],
 ) -> Result<(Flow, std::collections::HashMap<String, Uuid>), ApiError> {
     let canvas_nodes = stored
         .metadata
@@ -713,9 +835,23 @@ async fn canvas_to_flow(
             core_node = core_node.with_output("output", PortType::Any);
         }
 
-        // Pass the node config (resolve vault references under the flow owner)
-        if let Some(config) = data.get("config") {
-            let resolved = resolve_vault_refs(config.clone(), user_id, vault).await;
+        if let Some(manifest) = plugins
+            .iter()
+            .find(|manifest| manifest.name == node_type_str)
+        {
+            core_node = core_node.with_config(
+                plugin_node_config(
+                    data.get("config")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({})),
+                    manifest,
+                    workspace_id,
+                    vault,
+                )
+                .await?,
+            );
+        } else if let Some(config) = data.get("config") {
+            let resolved = resolve_vault_refs(config.clone(), workspace_id, vault).await?;
             core_node = core_node.with_config(resolved);
         }
 
@@ -757,17 +893,275 @@ fn parse_port_type(s: &str) -> PortType {
     }
 }
 
+fn require_integration_owner(ctx: &WorkspaceContext) -> Result<(), ApiError> {
+    if ctx.role == WorkspaceRole::Owner {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("Owner role required"))
+    }
+}
+
+fn integration_provisioning_allowed() -> Result<(), ApiError> {
+    let base = std::env::var("Z8_PUBLIC_BASE_URL").map_err(|_| {
+        ApiError::bad_request("Integration provisioning requires Z8_PUBLIC_BASE_URL")
+    })?;
+    let url = url::Url::parse(&base)
+        .map_err(|_| ApiError::bad_request("Z8_PUBLIC_BASE_URL is invalid"))?;
+    let loopback = url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    });
+    if url.scheme() == "https" || (url.scheme() == "http" && loopback) {
+        // HTTPS termination and backend network isolation are operator responsibilities.
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(
+            "Integration provisioning requires HTTPS except on loopback",
+        ))
+    }
+}
+
+fn required_integration_text<'a>(
+    body: &'a serde_json::Value,
+    field: &str,
+    max_bytes: usize,
+) -> Result<&'a str, ApiError> {
+    let value = body
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ApiError::bad_request(format!("Missing '{field}' field")))?;
+    if value.trim().is_empty() || value.len() > max_bytes {
+        return Err(ApiError::bad_request(format!(
+            "'{field}' must be 1-{max_bytes} bytes"
+        )));
+    }
+    Ok(value)
+}
+
+fn random_integration_secret() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn no_store_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    headers
+}
+
+async fn cleanup_integration_secret(state: &AppState, workspace_id: Uuid, key: &str) {
+    if let Err(error) = state.vault.delete_in_workspace(workspace_id, key).await {
+        warn!(vault_key = key, error = %error, "Failed to clean up integration secret");
+    }
+}
+
+async fn delete_integration_secret(
+    state: &AppState,
+    workspace_id: Uuid,
+    key: &str,
+) -> Result<(), ApiError> {
+    state
+        .vault
+        .delete_in_workspace(workspace_id, key)
+        .await
+        .map_err(|error| {
+            warn!(vault_key = key, error = %error, "Failed to remove integration secret");
+            ApiError::internal("Failed to remove integration secret")
+        })
+}
+
+/// POST /api/v1/integrations/connectors/:connector/bindings
+async fn create_integration_binding(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
+    Path(connector): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<(StatusCode, HeaderMap, Json<serde_json::Value>), ApiError> {
+    let spec = state
+        .connector(&connector)
+        .ok_or_else(|| ApiError::not_found("Connector not found"))?;
+    require_integration_owner(&ctx)?;
+    integration_provisioning_allowed()?;
+    let external_account_id = required_integration_text(&body, "external_account_id", 128)?;
+    let source = body
+        .get("source")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| ApiError::bad_request("Missing 'source' field"))?;
+    let source_kind = required_integration_text(source, "kind", 64)?;
+    if !spec.supports_source_kind(source_kind) {
+        return Err(ApiError::bad_request("Unsupported source kind"));
+    }
+    let source_ref = required_integration_text(source, "ref", 128)?;
+    let flow_id = body["flow_id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| ApiError::bad_request("'flow_id' must be a UUID"))?;
+    let revision_id = body["deployment_revision_id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| ApiError::bad_request("'deployment_revision_id' must be a UUID"))?;
+    let snapshot = state
+        .storage
+        .get_deployment_revision_in_workspace(ctx.workspace_id, flow_id, revision_id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::not_found("Deployment revision not found"))?;
+    if collect_hook_routes(&snapshot)?.len() != 1 {
+        return Err(ApiError::bad_request(
+            "Pinned deployment must contain exactly one webhook trigger",
+        ));
+    }
+
+    let binding_id = Uuid::now_v7();
+    let key_id = Uuid::now_v7();
+    let secret = random_integration_secret();
+    let vault_key = crate::integrations::key_vault_name(&spec.id, binding_id, key_id);
+    if let Err(error) = state
+        .vault
+        .store_in_workspace(ctx.workspace_id, &vault_key, &secret, Some(ctx.user_id))
+        .await
+    {
+        warn!(error = %error, "Failed to store integration binding secret");
+        cleanup_integration_secret(&state, ctx.workspace_id, &vault_key).await;
+        return Err(ApiError::internal(
+            "Failed to provision integration binding",
+        ));
+    }
+    if let Err(error) = state
+        .storage
+        .create_integration_binding(
+            ctx.workspace_id,
+            &spec.id,
+            external_account_id,
+            source_kind,
+            source_ref,
+            flow_id,
+            revision_id,
+            binding_id,
+            key_id,
+        )
+        .await
+    {
+        cleanup_integration_secret(&state, ctx.workspace_id, &vault_key).await;
+        return Err(ApiError::from(error));
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        no_store_headers(),
+        Json(serde_json::json!({
+            "z8_binding_id": binding_id,
+            "key_id": key_id,
+            "secret": secret,
+        })),
+    ))
+}
+
+/// POST /api/v1/integrations/connectors/:connector/bindings/:id/rotate
+async fn rotate_integration_binding_key(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
+    Path((connector, binding_id)): Path<(String, Uuid)>,
+) -> Result<(StatusCode, HeaderMap, Json<serde_json::Value>), ApiError> {
+    let spec = state
+        .connector(&connector)
+        .ok_or_else(|| ApiError::not_found("Connector not found"))?;
+    require_integration_owner(&ctx)?;
+    integration_provisioning_allowed()?;
+    let key_id = Uuid::now_v7();
+    let secret = random_integration_secret();
+    let vault_key = crate::integrations::key_vault_name(&spec.id, binding_id, key_id);
+    if let Err(error) = state
+        .vault
+        .store_in_workspace(ctx.workspace_id, &vault_key, &secret, Some(ctx.user_id))
+        .await
+    {
+        warn!(error = %error, "Failed to store rotated integration key");
+        cleanup_integration_secret(&state, ctx.workspace_id, &vault_key).await;
+        return Err(ApiError::internal("Failed to rotate integration key"));
+    }
+    if let Err(error) = state
+        .storage
+        .rotate_integration_binding_key(ctx.workspace_id, &spec.id, binding_id, key_id)
+        .await
+    {
+        cleanup_integration_secret(&state, ctx.workspace_id, &vault_key).await;
+        return Err(ApiError::from(error));
+    }
+    Ok((
+        StatusCode::CREATED,
+        no_store_headers(),
+        Json(serde_json::json!({ "key_id": key_id, "secret": secret })),
+    ))
+}
+/// DELETE /api/v1/integrations/connectors/:connector/bindings/:id/keys/:key_id
+async fn retire_integration_binding_key(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
+    Path((connector, binding_id, key_id)): Path<(String, Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let spec = state
+        .connector(&connector)
+        .ok_or_else(|| ApiError::not_found("Connector not found"))?;
+    require_integration_owner(&ctx)?;
+    state
+        .storage
+        .retire_integration_binding_key(ctx.workspace_id, &spec.id, binding_id, key_id)
+        .await
+        .map_err(ApiError::from)?;
+    delete_integration_secret(
+        &state,
+        ctx.workspace_id,
+        &crate::integrations::key_vault_name(&spec.id, binding_id, key_id),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({ "status": "retired" })))
+}
+/// DELETE /api/v1/integrations/connectors/:connector/bindings/:id
+async fn disable_integration_binding(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
+    Path((connector, binding_id)): Path<(String, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let spec = state
+        .connector(&connector)
+        .ok_or_else(|| ApiError::not_found("Connector not found"))?;
+    require_integration_owner(&ctx)?;
+    let key_ids = state
+        .storage
+        .disable_integration_binding(ctx.workspace_id, &spec.id, binding_id)
+        .await
+        .map_err(ApiError::from)?;
+    for key_id in key_ids {
+        delete_integration_secret(
+            &state,
+            ctx.workspace_id,
+            &crate::integrations::key_vault_name(&spec.id, binding_id, key_id),
+        )
+        .await?;
+    }
+    Ok(Json(serde_json::json!({ "status": "disabled" })))
+}
+
 /// GET /api/v1/vault
 /// List all credential keys (not values!)
 async fn list_credentials(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let keys = state
+    ctx.require_editor()?;
+    let mut keys = state
         .vault
-        .list_keys(claims.sub)
+        .list_keys_in_workspace(ctx.workspace_id)
         .await
         .map_err(|e| ApiError::internal(format!("Vault error: {}", e)))?;
+    keys.retain(|key| !key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX));
     Ok(Json(serde_json::json!({ "keys": keys })))
 }
 
@@ -776,19 +1170,23 @@ async fn list_credentials(
 /// Body: { "key": "openai_api_key", "value": "sk-..." }
 async fn store_credential(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let key = body["key"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing 'key' field"))?;
+    if key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX) {
+        return Err(ApiError::not_found("Credential not found"));
+    }
+    ctx.require_editor()?;
     let value = body["value"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing 'value' field"))?;
 
     state
         .vault
-        .store(claims.sub, key, value)
+        .store_in_workspace(ctx.workspace_id, key, value, Some(ctx.user_id))
         .await
         .map_err(|e| ApiError::internal(format!("Vault error: {}", e)))?;
 
@@ -799,12 +1197,16 @@ async fn store_credential(
 /// Retrieve a credential value
 async fn get_credential(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(key): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX) {
+        return Err(ApiError::not_found("Credential not found"));
+    }
+    ctx.require_editor()?;
     let value = state
         .vault
-        .retrieve(claims.sub, &key)
+        .retrieve_in_workspace(ctx.workspace_id, &key)
         .await
         .map_err(|e| ApiError::internal(format!("Vault error: {}", e)))?;
     Ok(Json(serde_json::json!({ "key": key, "value": value })))
@@ -814,34 +1216,32 @@ async fn get_credential(
 /// Delete a credential
 async fn delete_credential(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(key): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX) {
+        return Err(ApiError::not_found("Credential not found"));
+    }
+    ctx.require_editor()?;
     state
         .vault
-        .delete(claims.sub, &key)
+        .delete_in_workspace(ctx.workspace_id, &key)
         .await
         .map_err(|e| ApiError::internal(format!("Vault error: {}", e)))?;
     Ok(Json(serde_json::json!({ "status": "deleted", "key": key })))
 }
 
 /// GET /api/v1/flows/:id/executions
-/// Returns the persisted execution history for a flow (owner only).
+/// Returns persisted execution history for a flow visible in the active workspace.
 async fn get_executions(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // Authorize: the flow must belong to the caller.
-    state
-        .storage
-        .get_flow_for_user(id, claims.sub)
-        .await
-        .map_err(ApiError::from)?;
-
+    // Scoped to the active workspace: another workspace's flow id is a 404.
     let history = state
         .executions
-        .get_history(id, 50)
+        .get_history_in_workspace(ctx.workspace_id, id, 50)
         .await
         .map_err(ApiError::from)?;
 
@@ -854,14 +1254,15 @@ async fn get_executions(
 /// POST /api/v1/flows/:id/stop
 async fn stop_flow(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // Only the owner may stop a flow (A-02): another user's id 404s exactly
-    // like a missing flow, so ownership can't be probed.
+    ctx.require_editor()?;
+    // Only the workspace's editors may stop a flow (A-02): another workspace's
+    // id 404s exactly like a missing flow, so it can't be probed.
     state
         .storage
-        .get_flow_for_user(id, claims.sub)
+        .get_flow_in_workspace(ctx.workspace_id, id)
         .await
         .map_err(ApiError::from)?;
 
@@ -871,7 +1272,7 @@ async fn stop_flow(
     // flow kept accepting webhook requests.
     state
         .storage
-        .undeploy_flow(id)
+        .undeploy_flow_in_workspace(ctx.workspace_id, id)
         .await
         .map_err(ApiError::from)?;
     state.hook_limits.release(id);
@@ -978,13 +1379,13 @@ fn verify_hook_auth(
 
 /// Enforces a trigger's auth policy for an incoming hook request.
 ///
-/// Resolves `vault:` token references under the flow owner, then delegates to
+/// Resolves `vault:` token references in the flow's workspace, then delegates to
 /// [`verify_hook_auth`]. The error is the ready-to-send HTTP response.
 async fn authorize_trigger(
     config: &serde_json::Value,
     headers: &HeaderMap,
     body: &str,
-    owner_id: Uuid,
+    workspace_id: Uuid,
     vault: &dyn CredentialVault,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     let reject = |status: StatusCode, msg: &str| (status, Json(serde_json::json!({"error": msg})));
@@ -1008,13 +1409,16 @@ async fn authorize_trigger(
 
     let raw_token = config["authToken"].as_str().unwrap_or("");
     let expected = match raw_token.strip_prefix("vault:") {
-        Some(key) => vault.retrieve(owner_id, key).await.map_err(|e| {
-            warn!(error = %e, key, "Failed to resolve vault ref for webhook auth");
-            reject(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to resolve auth credential",
-            )
-        })?,
+        Some(key) => vault
+            .retrieve_in_workspace(workspace_id, key)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, key, "Failed to resolve vault ref for webhook auth");
+                reject(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to resolve auth credential",
+                )
+            })?,
         None => raw_token.to_string(),
     };
 
@@ -1030,7 +1434,7 @@ async fn authorize_trigger(
 /// a request to one trigger would also fire every other trigger's branch.
 /// Edges coming from pruned nodes are dropped too, so a shared downstream node
 /// only receives this branch's messages.
-fn restrict_to_trigger(flow: &mut Flow, trigger: Uuid) {
+pub(crate) fn restrict_to_trigger(flow: &mut Flow, trigger: Uuid) {
     let mut keep = std::collections::HashSet::from([trigger]);
     let mut queue = std::collections::VecDeque::from([trigger]);
     while let Some(node) = queue.pop_front() {
@@ -1103,10 +1507,10 @@ async fn hook_handler(
     // anything: the flow must be deployed AND expose this exact method + path.
     // This blocks triggering an arbitrary flow by id, using the wrong HTTP
     // method, or hitting a path the flow never configured. The matched route
-    // also yields the owner, which scopes credential resolution to their vault.
+    // also yields the flow's workspace, which scopes credential resolution to its vault.
     let hook = match state
         .storage
-        .find_hook_route(flow_id, &method_str, &sub_path)
+        .find_hook_route_scoped(flow_id, &method_str, &sub_path)
         .await
     {
         Ok(Some(hook)) => hook,
@@ -1128,10 +1532,14 @@ async fn hook_handler(
             );
         }
     };
-    let owner_id = hook.user_id;
+    let workspace_id = hook.workspace_id;
 
     // Run the deployed snapshot, never the live (editable) flow (A-05).
-    let snapshot = match state.storage.get_deployment(flow_id).await {
+    let snapshot = match state
+        .storage
+        .get_deployment_in_workspace(workspace_id, flow_id)
+        .await
+    {
         Ok(Some(flow)) => flow,
         Ok(None) => {
             warn!(flow_id = %flow_id, "Hook rejected: route has no deployment snapshot");
@@ -1162,7 +1570,7 @@ async fn hook_handler(
         &trigger_config,
         &headers,
         &body,
-        owner_id,
+        workspace_id,
         state.vault.as_ref(),
     )
     .await
@@ -1181,9 +1589,14 @@ async fn hook_handler(
         );
     };
 
-    // Build executable flow (vault refs resolved under the flow owner)
-    let (mut exec_flow, id_map) = match canvas_to_flow(&snapshot, owner_id, state.vault.as_ref())
-        .await
+    // Build executable flow (vault refs resolved in the flow's workspace)
+    let (mut exec_flow, id_map) = match canvas_to_flow(
+        &snapshot,
+        workspace_id,
+        state.vault.as_ref(),
+        &state.plugin_nodes(),
+    )
+    .await
     {
         Ok(result) => result,
         Err(e) => {
@@ -1324,12 +1737,12 @@ async fn await_flow_response(
 /// so it can be imported by any user.
 async fn export_flow(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let flow = state
         .storage
-        .get_flow_for_user(id, claims.sub)
+        .get_flow_in_workspace(ctx.workspace_id, id)
         .await
         .map_err(ApiError::from)?;
 
@@ -1375,9 +1788,10 @@ async fn export_flow(
 /// populated with the canvas state from the export.
 async fn import_flow(
     State(state): State<Arc<AppState>>,
-    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    ctx.require_editor()?;
     // Validate export format
     let flow_data = payload
         .get("flow")
@@ -1443,10 +1857,9 @@ async fn import_flow(
 
         for node in canvas_nodes {
             let node_type = node["data"]["type"].as_str().unwrap_or("unknown");
-            // VALID_NODE_TYPES covers the built-ins, which are known at compile
-            // time. WASM plugins are registered at startup and cannot be in a
-            // const, so ask the engine too — otherwise an installed, loadable
-            // plugin is rejected as an unsupported type.
+            // VALID_NODE_TYPES covers compile-time built-ins. WASM plugins and
+            // optional native connector nodes are registered at startup, so
+            // ask the engine before rejecting them as unsupported.
             if !VALID_NODE_TYPES.contains(&node_type)
                 && !state.engine.has_node_type(node_type).await
             {
@@ -1502,10 +1915,10 @@ async fn import_flow(
         .map(|a| a.len())
         .unwrap_or(0);
 
-    // Save with user ownership
+    // Save into the active workspace
     state
         .storage
-        .save_flow_with_user(&flow, claims.sub)
+        .save_flow_in_workspace(ctx.workspace_id, &flow, Some(ctx.user_id))
         .await
         .map_err(ApiError::from)?;
 
@@ -1655,5 +2068,109 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"abcd"));
         assert!(ct_eq(b"", b""));
+    }
+    #[tokio::test]
+    async fn plugin_vault_access_requires_declared_credentials() {
+        use z8run_storage::credential_vault::SqliteCredentialVault;
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE credentials (workspace_id TEXT NOT NULL, user_id TEXT, key TEXT NOT NULL, encrypted_value BLOB NOT NULL, nonce BLOB NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (workspace_id, key))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let vault = SqliteCredentialVault::new(pool, "plugin-config-test");
+        let workspace_id = Uuid::now_v7();
+        vault
+            .store_in_workspace(workspace_id, "k", "secret-value", None)
+            .await
+            .unwrap();
+        let manifest = z8run_runtime::PluginManifest::from_toml(
+            r#"name = "plugin-node"
+version = "0.1.0"
+description = "test"
+author = "test"
+category = "network"
+inputs = []
+outputs = []
+wasm_file = "plugin.wasm"
+
+[capabilities]
+http_hosts = ["api.example.com"]
+
+[[credentials]]
+name = "api"
+hosts = ["api.example.com"]
+header = "Authorization"
+"#,
+        )
+        .unwrap();
+
+        let compile = |node_type: &str, config: serde_json::Value| {
+            let mut flow = Flow::new("plugin credentials");
+            flow.metadata.positions.insert(
+                "canvas_nodes".to_string(),
+                json!([{ "id": "n1", "data": { "type": node_type, "config": config } }]),
+            );
+            flow
+        };
+
+        let error = canvas_to_flow(
+            &compile("plugin-node", json!({ "token": "vault:k" })),
+            workspace_id,
+            &vault,
+            std::slice::from_ref(&manifest),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "Plugin nodes may use vault secrets only through declared credentials"
+        );
+
+        let error = canvas_to_flow(
+            &compile(
+                "plugin-node",
+                json!({ "credentials": { "other": "vault:k" } }),
+            ),
+            workspace_id,
+            &vault,
+            std::slice::from_ref(&manifest),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, "Unknown plugin credential 'other'");
+
+        let (flow, _) = canvas_to_flow(
+            &compile(
+                "plugin-node",
+                json!({ "credentials": { "api": "vault:k" } }),
+            ),
+            workspace_id,
+            &vault,
+            std::slice::from_ref(&manifest),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(
+            flow.nodes[0].config,
+            json!({ "__credentials": { "api": "secret-value" } })
+        );
+        assert!(flow.nodes[0].config.get("credentials").is_none());
+
+        let (flow, _) = canvas_to_flow(
+            &compile("function", json!({ "token": "vault:k" })),
+            workspace_id,
+            &vault,
+            std::slice::from_ref(&manifest),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(flow.nodes[0].config, json!({ "token": "secret-value" }));
     }
 }

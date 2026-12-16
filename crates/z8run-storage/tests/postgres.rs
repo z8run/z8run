@@ -5,10 +5,17 @@
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 use z8run_core::flow::Flow;
+use z8run_storage::credential_vault::{CredentialVault, PgCredentialVault};
+use z8run_storage::migration::{
+    PG_MIGRATION_V1, PG_MIGRATION_V2, PG_MIGRATION_V3, PG_MIGRATION_V4, PG_MIGRATION_V5,
+};
 use z8run_storage::postgres::PgStorage;
 use z8run_storage::repository::{
-    ExecutionRepository, FlowRepository, HookMatch, HookRoute, UserRecord, UserRepository,
+    personal_workspace_id, ExecutionRepository, FlowRepository, HookRoute, IntegrationKeyState,
+    IntegrationReceiptOutcome, IntegrationRunState, UserRecord, UserRepository, WorkspaceHookMatch,
+    WorkspaceRepository, WorkspaceRole,
 };
+use z8run_storage::StorageError;
 
 static RESET: OnceCell<()> = OnceCell::const_new();
 
@@ -83,9 +90,10 @@ fn route(method: &str, path: &str, node_id: &str) -> HookRoute {
     }
 }
 
-fn matched(owner: Uuid, node_id: &str) -> Option<HookMatch> {
-    Some(HookMatch {
-        user_id: owner,
+fn matched(workspace_id: Uuid, user_id: Option<Uuid>, node_id: &str) -> Option<WorkspaceHookMatch> {
+    Some(WorkspaceHookMatch {
+        workspace_id,
+        user_id,
         node_id: node_id.to_string(),
     })
 }
@@ -94,88 +102,141 @@ fn matched(owner: Uuid, node_id: &str) -> Option<HookMatch> {
 async fn deploy_redeploy_and_undeploy() {
     let pg = pg_or_skip!();
     let owner = owner(&pg).await;
+    let workspace_id = personal_workspace_id(owner);
     let mut flow = Flow::new("original");
-    pg.save_flow_with_user(&flow, owner).await.unwrap();
-
-    pg.deploy_flow(
+    pg.save_flow_in_workspace(workspace_id, &flow, Some(owner))
+        .await
+        .unwrap();
+    pg.deploy_flow_in_workspace(
+        workspace_id,
         flow.id,
-        owner,
+        Some(owner),
         &flow,
         &[route("POST", "/a", "n1"), route("GET", "/b", "n2")],
     )
     .await
     .unwrap();
     assert_eq!(
-        pg.find_hook_route(flow.id, "POST", "/a").await.unwrap(),
-        matched(owner, "n1")
+        pg.find_hook_route_scoped(flow.id, "POST", "/a")
+            .await
+            .unwrap(),
+        matched(workspace_id, Some(owner), "n1")
     );
     assert_eq!(
-        pg.find_hook_route(flow.id, "GET", "/a").await.unwrap(),
+        pg.find_hook_route_scoped(flow.id, "GET", "/a")
+            .await
+            .unwrap(),
         None
     );
 
     // Edits after deploy don't change the snapshot (A-05).
     flow.name = "edited".to_string();
-    pg.save_flow(&flow).await.unwrap();
+    pg.save_flow_in_workspace(workspace_id, &flow, Some(owner))
+        .await
+        .unwrap();
     assert_eq!(
-        pg.get_deployment(flow.id).await.unwrap().map(|f| f.name),
+        pg.get_deployment_in_workspace(workspace_id, flow.id)
+            .await
+            .unwrap()
+            .map(|f| f.name),
         Some("original".to_string())
     );
 
     // A redeploy replaces routes and snapshot atomically.
-    pg.deploy_flow(flow.id, owner, &flow, &[route("POST", "/c", "n3")])
-        .await
-        .unwrap();
+    pg.deploy_flow_in_workspace(
+        workspace_id,
+        flow.id,
+        Some(owner),
+        &flow,
+        &[route("POST", "/c", "n3")],
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        pg.find_hook_route(flow.id, "POST", "/a").await.unwrap(),
+        pg.find_hook_route_scoped(flow.id, "POST", "/a")
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(
-        pg.find_hook_route(flow.id, "POST", "/c").await.unwrap(),
-        matched(owner, "n3")
+        pg.find_hook_route_scoped(flow.id, "POST", "/c")
+            .await
+            .unwrap(),
+        matched(workspace_id, Some(owner), "n3")
     );
     assert_eq!(
-        pg.get_deployment(flow.id).await.unwrap().map(|f| f.name),
+        pg.get_deployment_in_workspace(workspace_id, flow.id)
+            .await
+            .unwrap()
+            .map(|f| f.name),
         Some("edited".to_string())
     );
 
     // Undeploy removes both.
-    pg.undeploy_flow(flow.id).await.unwrap();
+    pg.undeploy_flow_in_workspace(workspace_id, flow.id)
+        .await
+        .unwrap();
     assert_eq!(
-        pg.find_hook_route(flow.id, "POST", "/c").await.unwrap(),
+        pg.find_hook_route_scoped(flow.id, "POST", "/c")
+            .await
+            .unwrap(),
         None
     );
-    assert!(pg.get_deployment(flow.id).await.unwrap().is_none());
+    assert!(pg
+        .get_deployment_in_workspace(workspace_id, flow.id)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
 async fn deleting_a_flow_retires_its_hooks() {
     let pg = pg_or_skip!();
     let owner = owner(&pg).await;
+    let workspace_id = personal_workspace_id(owner);
     let flow = Flow::new("to delete");
-    pg.save_flow_with_user(&flow, owner).await.unwrap();
-    pg.deploy_flow(flow.id, owner, &flow, &[route("POST", "/x", "n1")])
+    pg.save_flow_in_workspace(workspace_id, &flow, Some(owner))
         .await
         .unwrap();
+    pg.deploy_flow_in_workspace(
+        workspace_id,
+        flow.id,
+        Some(owner),
+        &flow,
+        &[route("POST", "/x", "n1")],
+    )
+    .await
+    .unwrap();
 
-    pg.delete_flow_for_user(flow.id, owner).await.unwrap();
+    pg.delete_flow_in_workspace(workspace_id, flow.id)
+        .await
+        .unwrap();
     assert_eq!(
-        pg.find_hook_route(flow.id, "POST", "/x").await.unwrap(),
+        pg.find_hook_route_scoped(flow.id, "POST", "/x")
+            .await
+            .unwrap(),
         None
     );
-    assert!(pg.get_deployment(flow.id).await.unwrap().is_none());
+    assert!(pg
+        .get_deployment_in_workspace(workspace_id, flow.id)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
 async fn execution_terminal_states_and_startup_reconciliation() {
     let pg = pg_or_skip!();
     let owner = owner(&pg).await;
+    let workspace_id = personal_workspace_id(owner);
     let flow = Flow::new("runs");
-    pg.save_flow_with_user(&flow, owner).await.unwrap();
+    pg.save_flow_in_workspace(workspace_id, &flow, Some(owner))
+        .await
+        .unwrap();
     let status = |id: Uuid| {
         let pg = &pg;
         async move {
-            pg.get_history(flow.id, 10)
+            pg.get_history_in_workspace(workspace_id, flow.id, 10)
                 .await
                 .unwrap()
                 .into_iter()
@@ -203,4 +264,1081 @@ async fn execution_terminal_states_and_startup_reconciliation() {
         status(stale).await,
         ("stopped".to_string(), Some("interrupted".to_string()))
     );
+}
+
+#[tokio::test]
+async fn workspace_repository_scopes_flows_hooks_vault_and_members() {
+    let pg = pg_or_skip!();
+    let alice = owner(&pg).await;
+    let bob = owner(&pg).await;
+    let (alice_ws, bob_ws) = (personal_workspace_id(alice), personal_workspace_id(bob));
+
+    let mut flow = Flow::new("alice flow");
+    pg.save_flow_in_workspace(alice_ws, &flow, Some(alice))
+        .await
+        .unwrap();
+    pg.deploy_flow_in_workspace(
+        alice_ws,
+        flow.id,
+        Some(alice),
+        &flow,
+        &[route("POST", "/", "n1")],
+    )
+    .await
+    .unwrap();
+    let run = pg.record_start(flow.id, Uuid::now_v7()).await.unwrap();
+
+    // Another workspace can neither read nor change the flow, even by id.
+    flow.name = "hijacked".to_string();
+    assert!(matches!(
+        pg.save_flow_in_workspace(bob_ws, &flow, Some(bob)).await,
+        Err(StorageError::FlowNotFound(_))
+    ));
+    assert!(pg.get_flow_in_workspace(bob_ws, flow.id).await.is_err());
+    assert!(pg.delete_flow_in_workspace(bob_ws, flow.id).await.is_err());
+    assert!(pg
+        .deploy_flow_in_workspace(
+            bob_ws,
+            flow.id,
+            Some(bob),
+            &flow,
+            &[route("GET", "/x", "n9")]
+        )
+        .await
+        .is_err());
+    assert!(pg
+        .undeploy_flow_in_workspace(bob_ws, flow.id)
+        .await
+        .is_err());
+    assert!(pg
+        .get_history_in_workspace(bob_ws, flow.id, 10)
+        .await
+        .is_err());
+    assert!(pg
+        .get_deployment_in_workspace(bob_ws, flow.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        pg.get_flow_in_workspace(alice_ws, flow.id)
+            .await
+            .unwrap()
+            .name,
+        "alice flow"
+    );
+    assert_eq!(pg.get_flow_workspace(flow.id).await.unwrap(), alice_ws);
+    assert_eq!(
+        pg.find_hook_route_scoped(flow.id, "POST", "/")
+            .await
+            .unwrap(),
+        matched(alice_ws, Some(alice), "n1")
+    );
+    let history = pg
+        .get_history_in_workspace(alice_ws, flow.id, 10)
+        .await
+        .unwrap();
+    assert_eq!(history.iter().map(|h| h.id).collect::<Vec<_>>(), vec![run]);
+
+    // A shared-workspace hook resolves to its actual workspace.
+    let team = pg.create_workspace(alice, "team").await.unwrap();
+    let shared = Flow::new("shared");
+    pg.save_flow_in_workspace(team.id, &shared, Some(alice))
+        .await
+        .unwrap();
+    pg.deploy_flow_in_workspace(
+        team.id,
+        shared.id,
+        Some(alice),
+        &shared,
+        &[route("POST", "/", "n2")],
+    )
+    .await
+    .unwrap();
+    let hit = pg
+        .find_hook_route_scoped(shared.id, "POST", "/")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((hit.workspace_id, hit.user_id), (team.id, Some(alice)));
+
+    // Vault: same key, separate workspaces; foreign workspaces see nothing.
+    let vault = PgCredentialVault::new(pg.pool().clone(), "test-vault-secret");
+    vault
+        .store_in_workspace(team.id, "k", "team-secret", Some(alice))
+        .await
+        .unwrap();
+    vault
+        .store_in_workspace(alice_ws, "k", "personal-secret", Some(alice))
+        .await
+        .unwrap();
+    assert_eq!(
+        vault.retrieve_in_workspace(team.id, "k").await.unwrap(),
+        "team-secret"
+    );
+    assert_eq!(
+        vault.retrieve_in_workspace(alice_ws, "k").await.unwrap(),
+        "personal-secret"
+    );
+    assert!(vault.retrieve_in_workspace(bob_ws, "k").await.is_err());
+    assert!(vault
+        .list_keys_in_workspace(bob_ws)
+        .await
+        .unwrap()
+        .is_empty());
+    vault.delete_in_workspace(bob_ws, "k").await.unwrap();
+    assert_eq!(
+        vault.retrieve_in_workspace(team.id, "k").await.unwrap(),
+        "team-secret"
+    );
+
+    // Membership: roles, duplicate add, final owner protected.
+    pg.add_workspace_member(team.id, bob, WorkspaceRole::Viewer)
+        .await
+        .unwrap();
+    assert!(matches!(
+        pg.add_workspace_member(team.id, bob, WorkspaceRole::Editor)
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert_eq!(
+        pg.get_workspace_role(team.id, bob).await.unwrap(),
+        Some(WorkspaceRole::Viewer)
+    );
+    assert!(matches!(
+        pg.remove_workspace_member(team.id, alice).await,
+        Err(StorageError::Conflict(_))
+    ));
+    pg.remove_workspace_member(team.id, bob).await.unwrap();
+    assert_eq!(pg.get_workspace_role(team.id, bob).await.unwrap(), None);
+    assert!(pg
+        .list_workspaces_for_user(alice)
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m.id == team.id && m.role == WorkspaceRole::Owner));
+
+    // Deleting through the owning workspace retires deployment and routes.
+    pg.delete_flow_in_workspace(alice_ws, flow.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        pg.find_hook_route_scoped(flow.id, "POST", "/")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(pg
+        .get_deployment_in_workspace(alice_ws, flow.id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn workspace_repository_registration_and_oidc_are_atomic() {
+    let pg = pg_or_skip!();
+    let alice = owner(&pg).await;
+    let email = pg.get_user_by_id(alice).await.unwrap().email;
+
+    // A duplicate email rolls back the user and the personal workspace.
+    let dup = Uuid::now_v7();
+    assert!(pg
+        .create_user(&UserRecord {
+            id: dup,
+            email,
+            username: format!("u{}", dup.simple()),
+            password_hash: "x".to_string(),
+            roles: vec!["user".to_string()],
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .is_err());
+    assert!(pg.get_user_by_id(dup).await.is_err());
+    assert_eq!(
+        pg.get_workspace_role(personal_workspace_id(dup), dup)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let issuer = format!("https://idp.example/{}", Uuid::now_v7());
+    let user = pg
+        .create_oidc_user(
+            &issuer,
+            "sub-1",
+            &format!("{}@sso.example.com", Uuid::now_v7()),
+        )
+        .await
+        .unwrap();
+    assert!(user.username.starts_with("oidc-") && user.username.len() == 69);
+    assert_eq!(pg.get_user_by_id(user.id).await.unwrap().password_hash, "");
+    assert_eq!(
+        pg.get_workspace_role(personal_workspace_id(user.id), user.id)
+            .await
+            .unwrap(),
+        Some(WorkspaceRole::Owner)
+    );
+    assert_eq!(
+        pg.get_user_by_oidc_identity(&issuer, "sub-1")
+            .await
+            .unwrap()
+            .map(|u| u.id),
+        Some(user.id)
+    );
+    // Same identity again, or an existing email, is a conflict (no implicit link).
+    assert!(matches!(
+        pg.create_oidc_user(&issuer, "sub-1", "fresh@sso.example.com")
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    let alice_email = pg.get_user_by_id(alice).await.unwrap().email;
+    assert!(matches!(
+        pg.create_oidc_user(&issuer, "sub-2", &alice_email).await,
+        Err(StorageError::Conflict(_))
+    ));
+    pg.link_oidc_identity(alice, &issuer, "sub-2")
+        .await
+        .unwrap();
+    assert!(matches!(
+        pg.link_oidc_identity(user.id, &issuer, "sub-2").await,
+        Err(StorageError::Conflict(_))
+    ));
+}
+#[tokio::test]
+async fn workspace_repository_concurrent_owner_removal() {
+    let pg = pg_or_skip!();
+    let (alice, bob) = (owner(&pg).await, owner(&pg).await);
+    let team = pg
+        .create_workspace(alice, &format!("team-{}", Uuid::now_v7()))
+        .await
+        .unwrap();
+    pg.add_workspace_member(team.id, bob, WorkspaceRole::Owner)
+        .await
+        .unwrap();
+
+    let (alice_removed, bob_removed) = tokio::join!(
+        pg.remove_workspace_member(team.id, alice),
+        pg.remove_workspace_member(team.id, bob),
+    );
+    assert_ne!(alice_removed.is_ok(), bob_removed.is_ok());
+    let alice_is_owner =
+        pg.get_workspace_role(team.id, alice).await.unwrap() == Some(WorkspaceRole::Owner);
+    let bob_is_owner =
+        pg.get_workspace_role(team.id, bob).await.unwrap() == Some(WorkspaceRole::Owner);
+    assert_eq!(usize::from(alice_is_owner) + usize::from(bob_is_owner), 1);
+}
+
+#[tokio::test]
+async fn oidc_attempt_single_use() {
+    let pg = pg_or_skip!();
+    let link_user_id = owner(&pg).await;
+    let now = chrono::Utc::now();
+    let state_hash = Uuid::now_v7().to_string();
+    pg.create_oidc_attempt(
+        &state_hash,
+        "nonce",
+        "verifier",
+        Some(link_user_id),
+        "/flow/example",
+        now + chrono::Duration::minutes(5),
+    )
+    .await
+    .unwrap();
+
+    let attempt = pg
+        .consume_oidc_attempt(&state_hash, now)
+        .await
+        .unwrap()
+        .expect("live attempt is consumed");
+    assert_eq!(attempt.link_user_id, Some(link_user_id));
+    assert_eq!(attempt.nonce, "nonce");
+    assert!(pg
+        .consume_oidc_attempt(&state_hash, now)
+        .await
+        .unwrap()
+        .is_none());
+
+    let expired_hash = Uuid::now_v7().to_string();
+    pg.create_oidc_attempt(
+        &expired_hash,
+        "expired-nonce",
+        "expired-verifier",
+        Some(link_user_id),
+        "/",
+        now - chrono::Duration::seconds(1),
+    )
+    .await
+    .unwrap();
+    assert!(pg
+        .consume_oidc_attempt(&expired_hash, now)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Backfills a pre-workspace (V5) schema in a scratch schema, so the shared
+/// test schema stays untouched.
+#[tokio::test]
+async fn migration_v6_backfill_assigns_workspaces_and_preserves_data() {
+    let Ok(url) = std::env::var("Z8_TEST_POSTGRES_URL") else {
+        eprintln!("skipped: Z8_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let database = url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    assert!(database.contains("test"), "refusing to touch '{database}'");
+
+    let admin = sqlx::PgPool::connect(&url).await.expect("connect");
+    sqlx::raw_sql("DROP SCHEMA IF EXISTS v6_backfill CASCADE; CREATE SCHEMA v6_backfill;")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET search_path TO v6_backfill")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    for sql in [
+        PG_MIGRATION_V1,
+        PG_MIGRATION_V2,
+        PG_MIGRATION_V3,
+        PG_MIGRATION_V4,
+        PG_MIGRATION_V5,
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    }
+    for v in 1..=5 {
+        sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, NOW())")
+            .bind(v)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let u1 = Uuid::now_v7().to_string();
+    let u2 = Uuid::now_v7().to_string();
+    let (f1, f2, f3) = (
+        Uuid::now_v7().to_string(),
+        Uuid::now_v7().to_string(),
+        Uuid::now_v7().to_string(),
+    );
+    let missing = Uuid::now_v7().to_string();
+    for (id, name) in [(&u1, "alice"), (&u2, "bob")] {
+        sqlx::query("INSERT INTO users (id, email, username, password_hash, roles, created_at, updated_at) VALUES ($1, $2, $3, $4, 'user', NOW(), NOW())")
+            .bind(id).bind(format!("{name}@example.com")).bind(name).bind(format!("hash-{name}"))
+            .execute(&pool).await.unwrap();
+    }
+    for (id, owner) in [(&f1, Some(&u1)), (&f2, Some(&u2)), (&f3, None)] {
+        sqlx::query("INSERT INTO flows (id, name, data, created_at, updated_at, user_id) VALUES ($1, 'n', $2, NOW(), NOW(), $3)")
+            .bind(id).bind(serde_json::json!({ "marker": id })).bind(owner)
+            .execute(&pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO executions (id, flow_id, trace_id, status, started_at, node_logs) VALUES ('e1', $1, 'tr', 'completed', NOW(), '{\"a\":1}')")
+        .bind(&f1).execute(&pool).await.unwrap();
+    for (owner, byte) in [(&u1, 1u8), (&u2, 2)] {
+        sqlx::query("INSERT INTO credentials (user_id, key, encrypted_value, nonce, created_at, updated_at) VALUES ($1, 'k', $2, $3, NOW(), NOW())")
+            .bind(owner).bind(vec![byte, 0xff, 0x00, byte]).bind(vec![byte; 12])
+            .execute(&pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO connections (id, user_id, name, conn_type, encrypted_data, nonce, created_at, updated_at) VALUES ('c1', $1, 'db', 'pg', $2, $3, NOW(), NOW())")
+        .bind(&u1).bind(vec![9u8, 8, 7]).bind(vec![5u8; 12]).execute(&pool).await.unwrap();
+    for (flow, owner, method) in [
+        (&f1, &u1, "POST"),      // consistent: survives
+        (&f2, &u1, "POST"),      // route owner != flow owner
+        (&f2, &u2, "GET"),       // deployment owner != flow owner
+        (&f3, &u1, "POST"),      // ownerless flow
+        (&missing, &u1, "POST"), // no parent flow
+    ] {
+        sqlx::query("INSERT INTO hook_routes (flow_id, user_id, method, path, node_id, node_type, created_at) VALUES ($1, $2, $3, '/', 'n1', 'webhook-trigger', NOW())")
+            .bind(flow).bind(owner).bind(method).execute(&pool).await.unwrap();
+    }
+    for (flow, owner) in [(&f1, &u1), (&f2, &u1), (&f3, &u1), (&missing, &u2)] {
+        sqlx::query("INSERT INTO flow_deployments (flow_id, user_id, snapshot, deployed_at) VALUES ($1, $2, $3, NOW())")
+            .bind(flow).bind(owner).bind(serde_json::json!({ "snapshot": flow }))
+            .execute(&pool).await.unwrap();
+    }
+    let text = |sql: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(&sql)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| "<null>".to_string())
+        }
+    };
+    let snapshots = "SELECT string_agg(snapshot::text, '|' ORDER BY flow_id) FROM flow_deployments";
+    let flows = "SELECT string_agg(data::text, '|' ORDER BY id) FROM flows";
+    let (snapshots_before, flows_before) = (text(snapshots.into()).await, text(flows.into()).await);
+
+    z8run_storage::migration::run_pg_migrations(&pool)
+        .await
+        .unwrap();
+
+    let p = |u: &str| personal_workspace_id(Uuid::parse_str(u).unwrap()).to_string();
+    let q = |o: &str| {
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            format!("z8run:orphan:{o}").as_bytes(),
+        )
+        .to_string()
+    };
+    let ws = |table: &str, key: &str, id: &str| {
+        text(format!(
+            "SELECT workspace_id FROM {table} WHERE {key} = '{id}'"
+        ))
+    };
+
+    assert_eq!(
+        text("SELECT COUNT(*)::text FROM workspace_members".into()).await,
+        "2"
+    );
+    assert_eq!(ws("flows", "id", &f1).await, p(&u1));
+    assert_eq!(ws("flows", "id", &f2).await, p(&u2));
+    assert_eq!(ws("flows", "id", &f3).await, q("null"));
+    assert_eq!(
+        text(format!(
+            "SELECT COUNT(*)::text FROM workspace_members WHERE workspace_id = '{}'",
+            q("null")
+        ))
+        .await,
+        "0"
+    );
+    assert_eq!(text(flows.into()).await, flows_before);
+    assert_eq!(
+        text("SELECT node_logs::text FROM executions WHERE id = 'e1'".into()).await,
+        r#"{"a": 1}"#
+    );
+    assert_eq!(ws("credentials", "user_id", &u2).await, p(&u2));
+    assert_eq!(
+        text(format!("SELECT encode(encrypted_value, 'hex') || encode(nonce, 'hex') FROM credentials WHERE workspace_id = '{}' AND key = 'k'", p(&u2))).await,
+        format!("02ff0002{}", "02".repeat(12))
+    );
+    assert_eq!(
+        text("SELECT encode(encrypted_data, 'hex') FROM connections WHERE id = 'c1'".into()).await,
+        "090807"
+    );
+    assert_eq!(ws("connections", "id", "c1").await, p(&u1));
+
+    assert_eq!(
+        text("SELECT COUNT(*)::text FROM hook_routes".into()).await,
+        "1"
+    );
+    assert_eq!(text("SELECT flow_id FROM hook_routes".into()).await, f1);
+    assert_eq!(
+        text(snapshots.into()).await,
+        snapshots_before,
+        "no snapshot is deleted or rewritten"
+    );
+    assert_eq!(ws("flow_deployments", "flow_id", &f1).await, p(&u1));
+    assert_eq!(ws("flow_deployments", "flow_id", &f2).await, q(&u1));
+    assert_eq!(ws("flow_deployments", "flow_id", &f3).await, q(&u1));
+    assert_eq!(ws("flow_deployments", "flow_id", &missing).await, q(&u2));
+
+    // Hash intact, column nullable, uniqueness rebuilt per workspace.
+    assert_eq!(
+        text("SELECT password_hash FROM users WHERE username = 'alice'".into()).await,
+        "hash-alice"
+    );
+    sqlx::query("INSERT INTO users (id, email, username, password_hash, roles, created_at, updated_at) VALUES ('o', 'o@x', 'o', NULL, 'user', NOW(), NOW())")
+        .execute(&pool).await.unwrap();
+    assert!(sqlx::query("INSERT INTO credentials (workspace_id, user_id, key, encrypted_value, nonce, created_at, updated_at) VALUES ($1, NULL, 'k', '\\x00', '\\x00', NOW(), NOW())")
+        .bind(p(&u2)).execute(&pool).await.is_err(), "(workspace_id, key) is unique");
+    assert!(sqlx::query("INSERT INTO credentials (workspace_id, user_id, key, encrypted_value, nonce, created_at, updated_at) VALUES ($1, NULL, 'k2', '\\x00', '\\x00', NOW(), NOW())")
+        .bind(q("no-such-workspace")).execute(&pool).await.is_err(), "workspace FK");
+
+    // Version recorded once; a second run is a no-op.
+    assert_eq!(
+        text("SELECT COUNT(*)::text FROM schema_migrations WHERE version = 6".into()).await,
+        "1"
+    );
+    assert_eq!(
+        text("SELECT COUNT(*)::text FROM schema_migrations WHERE version = 7".into()).await,
+        "1"
+    );
+    assert_eq!(
+        text("SELECT COUNT(*)::text FROM deployment_revisions".into()).await,
+        "4"
+    );
+    assert_eq!(
+        text("SELECT COUNT(*)::text FROM flow_deployments WHERE revision_id IS NOT NULL".into())
+            .await,
+        "4"
+    );
+    let workspaces = text("SELECT COUNT(*)::text FROM workspaces".into()).await;
+    z8run_storage::migration::run_pg_migrations(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        text("SELECT COUNT(*)::text FROM workspaces".into()).await,
+        workspaces
+    );
+    assert_eq!(
+        text("SELECT COUNT(*)::text FROM schema_migrations WHERE version = 6".into()).await,
+        "1"
+    );
+    assert_eq!(
+        text("SELECT COUNT(*)::text FROM schema_migrations WHERE version = 7".into()).await,
+        "1"
+    );
+    assert_eq!(
+        text("SELECT COUNT(*)::text FROM deployment_revisions".into()).await,
+        "4"
+    );
+
+    sqlx::raw_sql("DROP SCHEMA v6_backfill CASCADE")
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn immutable_revision_survives_redeploy_and_undeploy() {
+    let pg = pg_or_skip!();
+    let owner = owner(&pg).await;
+    let workspace_id = personal_workspace_id(owner);
+    let flow = Flow::new("live flow");
+    pg.save_flow_in_workspace(workspace_id, &flow, Some(owner))
+        .await
+        .unwrap();
+    let first = Flow::new("revision one");
+    let revision_one = pg
+        .deploy_flow_in_workspace(
+            workspace_id,
+            flow.id,
+            Some(owner),
+            &first,
+            &[route("POST", "/", "trigger")],
+        )
+        .await
+        .unwrap();
+    let second = Flow::new("revision two");
+    let revision_two = pg
+        .deploy_flow_in_workspace(
+            workspace_id,
+            flow.id,
+            Some(owner),
+            &second,
+            &[route("POST", "/", "trigger")],
+        )
+        .await
+        .unwrap();
+    assert_ne!(revision_one, revision_two);
+    assert_eq!(
+        pg.get_deployment_revision_in_workspace(workspace_id, flow.id, revision_one)
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "revision one"
+    );
+    assert_eq!(
+        pg.get_deployment_in_workspace(workspace_id, flow.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "revision two"
+    );
+    assert!(pg
+        .get_deployment_revision_in_workspace(Uuid::now_v7(), flow.id, revision_one)
+        .await
+        .unwrap()
+        .is_none());
+
+    let binding_id = Uuid::now_v7();
+    let first_key = Uuid::now_v7();
+    pg.create_integration_binding(
+        workspace_id,
+        "sample",
+        &format!("tenant-{binding_id}"),
+        "queue",
+        "source-v1",
+        flow.id,
+        revision_one,
+        binding_id,
+        first_key,
+    )
+    .await
+    .unwrap();
+    let next_key = Uuid::now_v7();
+    assert_eq!(
+        pg.rotate_integration_binding_key(workspace_id, "sample", binding_id, next_key)
+            .await
+            .unwrap(),
+        first_key
+    );
+    pg.retire_integration_binding_key(workspace_id, "sample", binding_id, first_key)
+        .await
+        .unwrap();
+
+    pg.undeploy_flow_in_workspace(workspace_id, flow.id)
+        .await
+        .unwrap();
+    assert!(pg
+        .get_deployment_in_workspace(workspace_id, flow.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(pg
+        .get_deployment_revision_in_workspace(workspace_id, flow.id, revision_two)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// Workspace + active binding + first key for a fresh owner.
+async fn bound_source(pg: &PgStorage, tenant: &str, source_ref: &str) -> (Uuid, Uuid, Uuid) {
+    let owner = owner(pg).await;
+    let workspace_id = personal_workspace_id(owner);
+    let flow = Flow::new("bound");
+    pg.save_flow_in_workspace(workspace_id, &flow, Some(owner))
+        .await
+        .unwrap();
+    let revision = pg
+        .deploy_flow_in_workspace(
+            workspace_id,
+            flow.id,
+            Some(owner),
+            &flow,
+            &[route("POST", "/", "trigger")],
+        )
+        .await
+        .unwrap();
+    let (binding, key) = (Uuid::now_v7(), Uuid::now_v7());
+    pg.create_integration_binding(
+        workspace_id,
+        "sample",
+        tenant,
+        "queue",
+        source_ref,
+        flow.id,
+        revision,
+        binding,
+        key,
+    )
+    .await
+    .unwrap();
+    (workspace_id, binding, key)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record(
+    pg: &PgStorage,
+    binding: Uuid,
+    key: Uuid,
+    nonce: &str,
+    event_id: &str,
+    hash: u8,
+    source_ref: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    max_pending: usize,
+) -> IntegrationReceiptOutcome {
+    pg.record_integration_event(
+        binding,
+        key,
+        nonce,
+        now + chrono::Duration::seconds(600),
+        event_id,
+        &[hash; 32],
+        "queue",
+        source_ref,
+        &serde_json::json!({"event_id": event_id}),
+        Uuid::now_v7(),
+        now,
+        max_pending,
+    )
+    .await
+    .unwrap()
+}
+
+/// One test: claims are global, so concurrent tests would steal each other's runs.
+#[tokio::test]
+async fn integration_receipt_queue_lease_and_concurrency() {
+    use IntegrationReceiptOutcome as O;
+    let pg = pg_or_skip!();
+    let suffix = Uuid::now_v7().simple().to_string();
+    let (workspace, binding, key) = bound_source(&pg, &format!("t-{suffix}"), "source-a").await;
+    let (_, other_binding, other_key) = bound_source(&pg, &format!("u-{suffix}"), "source-b").await;
+    let t0 = chrono::Utc::now();
+    let secs = chrono::Duration::seconds;
+
+    // Context scopes the key to the binding.
+    let ctx = pg
+        .integration_ingress_context(binding, key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ctx.workspace_id, workspace);
+    assert_eq!(ctx.key_state, Some(IntegrationKeyState::Active));
+    assert_eq!(
+        pg.integration_ingress_context(binding, other_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .key_state,
+        None
+    );
+
+    // Idempotency and nonce semantics.
+    let O::Queued(run_a) = record(&pg, binding, key, "n1", "e1", 1, "source-a", t0, 10).await
+    else {
+        panic!("expected queued");
+    };
+    assert_eq!(
+        record(&pg, binding, key, "n2", "e1", 1, "source-a", t0, 10).await,
+        O::Duplicate(run_a)
+    );
+    assert_eq!(
+        record(&pg, binding, key, "n2", "e1", 1, "source-a", t0, 10).await,
+        O::NonceReplay
+    );
+    assert_eq!(
+        record(&pg, binding, key, "n3", "e1", 2, "source-a", t0, 10).await,
+        O::Conflict
+    );
+    assert_eq!(
+        record(&pg, binding, key, "n3", "e9", 9, "source-a", t0, 10).await,
+        O::NonceReplay
+    );
+    assert!(matches!(
+        record(
+            &pg,
+            other_binding,
+            other_key,
+            "n1",
+            "e1",
+            1,
+            "source-b",
+            t0,
+            10
+        )
+        .await,
+        O::Queued(_)
+    ));
+    assert_eq!(
+        record(&pg, binding, key, "n4", "e2", 1, "nope", t0, 10).await,
+        O::SourceMismatch
+    );
+    assert_eq!(
+        record(&pg, binding, other_key, "n4", "e2", 1, "source-a", t0, 10).await,
+        O::KeyUnavailable
+    );
+    assert_eq!(
+        record(&pg, Uuid::now_v7(), key, "n4", "e2", 1, "source-a", t0, 10).await,
+        O::BindingNotFound
+    );
+    assert!(matches!(
+        record(&pg, binding, key, "n4", "e2", 1, "source-a", t0, 10).await,
+        O::Queued(_)
+    ));
+    assert!(matches!(
+        record(
+            &pg,
+            binding,
+            key,
+            "n1",
+            "e3",
+            1,
+            "source-a",
+            t0 + secs(601),
+            10
+        )
+        .await,
+        O::Queued(_)
+    ));
+
+    // Drain everything queued so far, then walk the lease lifecycle.
+    while pg
+        .claim_integration_run("drain", t0, t0 + secs(86_400))
+        .await
+        .unwrap()
+        .is_some()
+    {}
+    let (_, lease_binding, lease_key) = bound_source(&pg, &format!("l-{suffix}"), "source-l").await;
+    let mut runs = Vec::new();
+    for (i, event) in ["x1", "x2", "x3"].iter().enumerate() {
+        let O::Queued(run) = record(
+            &pg,
+            lease_binding,
+            lease_key,
+            &format!("n{i}"),
+            event,
+            1,
+            "source-l",
+            t0 + secs(i as i64),
+            10,
+        )
+        .await
+        else {
+            panic!("expected queued");
+        };
+        runs.push(run);
+    }
+    let lease_workspace = pg
+        .integration_ingress_context(lease_binding, lease_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .workspace_id;
+    let claim = pg
+        .claim_integration_run("w1", t0, t0 + secs(60))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.run_id, runs[0]);
+    assert_eq!(claim.event_body, serde_json::json!({"event_id": "x1"}));
+    let second = pg
+        .claim_integration_run("w2", t0, t0 + secs(60))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.run_id, runs[1]);
+    assert!(!pg
+        .refresh_integration_run_lease(runs[0], "w2", t0, t0 + secs(60))
+        .await
+        .unwrap());
+    assert!(pg
+        .refresh_integration_run_lease(runs[0], "w1", t0 + secs(30), t0 + secs(90))
+        .await
+        .unwrap());
+    assert!(!pg
+        .complete_integration_run(runs[0], "w2", IntegrationRunState::Completed, t0, None, t0)
+        .await
+        .unwrap());
+    assert!(!pg
+        .complete_integration_run(
+            runs[0],
+            "w1",
+            IntegrationRunState::Indeterminate,
+            t0,
+            None,
+            t0
+        )
+        .await
+        .unwrap());
+    assert!(pg
+        .complete_integration_run(
+            runs[0],
+            "w1",
+            IntegrationRunState::Completed,
+            t0 + secs(31),
+            None,
+            t0 + secs(31)
+        )
+        .await
+        .unwrap());
+    assert!(!pg
+        .complete_integration_run(
+            runs[0],
+            "w1",
+            IntegrationRunState::Failed,
+            t0,
+            Some("late"),
+            t0 + secs(31)
+        )
+        .await
+        .unwrap());
+    let expired = t0 + secs(61);
+    assert!(!pg
+        .refresh_integration_run_lease(runs[1], "w2", expired, expired + secs(60))
+        .await
+        .unwrap());
+    assert!(!pg
+        .complete_integration_run(
+            runs[1],
+            "w2",
+            IntegrationRunState::Failed,
+            expired,
+            Some("x"),
+            expired
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        pg.recover_expired_integration_runs(expired).await.unwrap(),
+        1
+    );
+    let status = |run| pg.integration_run_status_in_workspace(lease_workspace, run);
+    assert_eq!(
+        status(runs[1]).await.unwrap().unwrap().status,
+        IntegrationRunState::Indeterminate
+    );
+    assert_eq!(
+        status(runs[0]).await.unwrap().unwrap().status,
+        IntegrationRunState::Completed
+    );
+    assert_eq!(
+        status(runs[2]).await.unwrap().unwrap().status,
+        IntegrationRunState::Queued
+    );
+    assert!(pg
+        .integration_run_status_in_workspace(workspace, runs[0])
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        pg.claim_integration_run("w3", expired, expired + secs(60))
+            .await
+            .unwrap()
+            .unwrap()
+            .run_id,
+        runs[2]
+    );
+
+    // Concurrent same nonce: exactly one winner, the rest replays.
+    let (_, c_binding, c_key) = bound_source(&pg, &format!("c-{suffix}"), "source-c").await;
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let pg = pg.clone();
+            tokio::spawn(async move {
+                record(
+                    &pg,
+                    c_binding,
+                    c_key,
+                    "same",
+                    &format!("ev{i}"),
+                    1,
+                    "source-c",
+                    t0,
+                    100,
+                )
+                .await
+            })
+        })
+        .collect();
+    let mut outcomes = Vec::new();
+    for t in tasks {
+        outcomes.push(t.await.unwrap());
+    }
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, O::Queued(_)))
+            .count(),
+        1
+    );
+    assert_eq!(outcomes.iter().filter(|o| **o == O::NonceReplay).count(), 7);
+
+    // Concurrent same event with fresh nonces: one run, everyone else duplicates it.
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let pg = pg.clone();
+            tokio::spawn(async move {
+                record(
+                    &pg,
+                    c_binding,
+                    c_key,
+                    &format!("dup{i}"),
+                    "same-event",
+                    1,
+                    "source-c",
+                    t0,
+                    100,
+                )
+                .await
+            })
+        })
+        .collect();
+    let mut queued = None;
+    let mut dups = 0;
+    for t in tasks {
+        match t.await.unwrap() {
+            O::Queued(run) => assert!(queued.replace(run).is_none()),
+            O::Duplicate(_) => dups += 1,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(dups, 7);
+
+    // Capacity is exact under concurrency and refused nonces roll back.
+    let (_, q_binding, q_key) = bound_source(&pg, &format!("q-{suffix}"), "source-q").await;
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let pg = pg.clone();
+            tokio::spawn(async move {
+                record(
+                    &pg,
+                    q_binding,
+                    q_key,
+                    &format!("q{i}"),
+                    &format!("qe{i}"),
+                    1,
+                    "source-q",
+                    t0,
+                    3,
+                )
+                .await
+            })
+        })
+        .collect();
+    let mut accepted = Vec::new();
+    let mut full = Vec::new();
+    for (i, t) in tasks.into_iter().enumerate() {
+        match t.await.unwrap() {
+            O::Queued(_) => accepted.push(i),
+            O::QueueFull => full.push(i),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!((accepted.len(), full.len()), (3, 5));
+
+    // Concurrent claims hand each queued run to exactly one worker.
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let pg = pg.clone();
+            tokio::spawn(async move {
+                pg.claim_integration_run(&format!("cw{i}"), t0, t0 + secs(60))
+                    .await
+                    .unwrap()
+            })
+        })
+        .collect();
+    let mut claimed = Vec::new();
+    for t in tasks {
+        if let Some(c) = t.await.unwrap() {
+            claimed.push(c.run_id);
+        }
+    }
+    let unique: std::collections::HashSet<_> = claimed.iter().collect();
+    assert_eq!(unique.len(), claimed.len());
+    assert!(claimed.len() >= 4);
+    while pg
+        .claim_integration_run("drain", t0, t0 + secs(86_400))
+        .await
+        .unwrap()
+        .is_some()
+    {}
+
+    // A refused (queue-full) nonce stays usable once capacity exists.
+    let refused = full[0];
+    assert!(matches!(
+        record(
+            &pg,
+            q_binding,
+            q_key,
+            &format!("q{refused}"),
+            &format!("qe{refused}"),
+            1,
+            "source-q",
+            t0,
+            3
+        )
+        .await,
+        O::Queued(_)
+    ));
 }

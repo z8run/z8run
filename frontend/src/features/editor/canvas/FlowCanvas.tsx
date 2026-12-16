@@ -1,5 +1,7 @@
 import { Z8Node } from "@/features/editor/nodes/Z8Node";
 import { createNodeData } from "@/lib/nodeDefinitions";
+import { canEdit } from "@/lib/returnTo";
+import { useAuthStore } from "@/stores/authStore";
 import { useFlowStore } from "@/stores/flowStore";
 import { findNodeDefinition } from "@/stores/pluginStore";
 import { useUIStore } from "@/stores/uiStore";
@@ -29,6 +31,7 @@ export function FlowCanvas() {
   const onEdgesChange = useFlowStore((s) => s.onEdgesChange);
   const onConnect = useFlowStore((s) => s.onConnect);
   const addNode = useFlowStore((s) => s.addNode);
+  const editable = canEdit(useAuthStore((s) => s.user?.workspace_role));
   const openConfigPanel = useUIStore((s) => s.openConfigPanel);
 
   const onInit = useCallback(
@@ -39,13 +42,18 @@ export function FlowCanvas() {
   );
 
   // Handle drop from palette
-  const onDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "move";
-  }, []);
+  const onDragOver = useCallback(
+    (e: React.DragEvent) => {
+      if (!editable) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+    },
+    [editable],
+  );
 
   const onDrop = useCallback(
     (e: React.DragEvent) => {
+      if (!editable) return;
       e.preventDefault();
       const nodeType = e.dataTransfer.getData("application/z8run-node");
       if (!nodeType || !reactFlowRef.current) return;
@@ -60,15 +68,15 @@ export function FlowCanvas() {
 
       addNode(def.type, createNodeData(def), position);
     },
-    [addNode],
+    [addNode, editable],
   );
 
   // Open config panel on node double-click
   const onNodeDoubleClick = useCallback(
     (_: React.MouseEvent, node: { id: string }) => {
-      openConfigPanel(node.id);
+      if (editable) openConfigPanel(node.id);
     },
-    [openConfigPanel],
+    [editable, openConfigPanel],
   );
 
   const defaultEdgeOptions = useMemo(
@@ -107,6 +115,10 @@ export function FlowCanvas() {
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}
+        nodesDraggable={editable}
+        nodesConnectable={editable}
+        edgesReconnectable={editable}
+        elementsSelectable={editable}
         onInit={onInit}
         onDrop={onDrop}
         onDragOver={onDragOver}
@@ -117,8 +129,7 @@ export function FlowCanvas() {
         snapToGrid
         snapGrid={[20, 20]}
         minZoom={0.1}
-        maxZoom={4}
-        deleteKeyCode={["Delete", "Backspace"]}
+        deleteKeyCode={editable ? ["Delete", "Backspace"] : null}
         className="bg-canvas"
       >
         <Background

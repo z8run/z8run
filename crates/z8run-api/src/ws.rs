@@ -21,7 +21,7 @@ use crate::state::AppState;
 use z8run_core::engine::EngineEvent;
 
 /// WebSocket subprotocol used to carry the auth token.
-const AUTH_PROTOCOL: &str = "z8.jwt";
+pub const AUTH_PROTOCOL: &str = "z8.jwt";
 
 /// Mounts the WebSocket routes.
 pub fn ws_routes() -> Router<Arc<AppState>> {
@@ -56,14 +56,18 @@ async fn ws_handler(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let subprotocol_token = token_from_protocols(&headers);
-    let token =
-        match crate::auth::token_from_cookies(&headers).or_else(|| subprotocol_token.clone()) {
-            Some(t) => t,
-            None => {
-                warn!("WebSocket rejected: missing token");
-                return (StatusCode::UNAUTHORIZED, "Missing authentication token").into_response();
-            }
-        };
+    let cookie_token = crate::auth::token_from_cookies(&headers);
+    if cookie_token.is_some() && !crate::auth::request_origin_allowed(&headers) {
+        warn!("WebSocket rejected: origin not allowed");
+        return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
+    }
+    let token = match cookie_token.or_else(|| subprotocol_token.clone()) {
+        Some(t) => t,
+        None => {
+            warn!("WebSocket rejected: missing token");
+            return (StatusCode::UNAUTHORIZED, "Missing authentication token").into_response();
+        }
+    };
 
     let claims = match decode_jwt(&token, &state.jwt_secret) {
         Ok(c) if !c.is_expired() => c,
@@ -73,15 +77,53 @@ async fn ws_handler(
         }
     };
 
-    let user_id = claims.sub;
+    // Same checks as the REST middlewares: the user must still exist and be a
+    // live member of the token's workspace.
+    match state.user_storage.get_user_by_id(claims.sub).await {
+        Ok(_) => {}
+        Err(z8run_storage::StorageError::UserNotFound(_)) => {
+            return (StatusCode::UNAUTHORIZED, "Unknown user").into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    match state
+        .workspaces
+        .get_workspace_role(claims.workspace_id, claims.sub)
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::FORBIDDEN,
+                "Not a member of the active workspace",
+            )
+                .into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+
+    let (user_id, workspace_id) = (claims.sub, claims.workspace_id);
     // When the client authenticated via subprotocol, echo it back so the
     // handshake completes; cookie-authenticated clients need no subprotocol.
     if subprotocol_token.is_some() {
         ws.protocols([AUTH_PROTOCOL])
-            .on_upgrade(move |socket| handle_socket(socket, state, user_id))
+            .on_upgrade(move |socket| handle_socket(socket, state, user_id, workspace_id))
     } else {
-        ws.on_upgrade(move |socket| handle_socket(socket, state, user_id))
+        ws.on_upgrade(move |socket| handle_socket(socket, state, user_id, workspace_id))
     }
+}
+
+/// Live authorization: the user still exists and is still a member of the
+/// workspace. Any storage error fails closed.
+async fn still_authorized(state: &AppState, user_id: Uuid, workspace_id: Uuid) -> bool {
+    state.user_storage.get_user_by_id(user_id).await.is_ok()
+        && matches!(
+            state
+                .workspaces
+                .get_workspace_role(workspace_id, user_id)
+                .await,
+            Ok(Some(_))
+        )
 }
 
 /// Converts an EngineEvent to a JSON value for the frontend.
@@ -193,29 +235,44 @@ fn event_to_json(event: &EngineEvent) -> serde_json::Value {
     }
 }
 
+/// How often an idle connection re-checks that its member is still authorized.
+const REVALIDATE_EVERY: Duration = Duration::from_secs(5);
+
 /// Handles an active WebSocket connection with keepalive pings.
 ///
-/// `user_id` identifies the authenticated client. Engine events are filtered so
-/// a client only receives events for flows it owns (SEC-003): each event's
-/// `flow_id` is resolved to its owner via a small per-connection cache, so one
-/// user's execution previews/errors are never streamed to another user.
-async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, user_id: Uuid) {
-    info!(user_id = %user_id, "New WebSocket connection established");
+/// Engine events are filtered to flows of the token's workspace (SEC-003) and
+/// each forwarded event re-checks live membership, so a revoked member or
+/// deleted user stops receiving previews at once and the socket is closed;
+/// idle sockets are re-checked every few seconds.
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    user_id: Uuid,
+    workspace_id: Uuid,
+) {
+    info!(user_id = %user_id, workspace_id = %workspace_id, "New WebSocket connection established");
 
     // Subscribe to engine events
     let mut event_rx = state.engine.subscribe_events();
 
-    // Per-connection cache of flow_id -> "owned by this user". A flow's owner
-    // never changes, so caching avoids a DB lookup on every event. Flows whose
-    // owner cannot be resolved are treated as not-owned (fail closed).
-    let mut ownership: HashMap<Uuid, bool> = HashMap::new();
+    let mut revalidate = interval(REVALIDATE_EVERY);
+    revalidate.tick().await; // consume the immediate first tick
 
     // Ping interval to keep the connection alive
     let mut ping_interval = interval(Duration::from_secs(30));
     ping_interval.tick().await; // consume the immediate first tick
+    let mut flow_in_workspace: HashMap<Uuid, bool> = HashMap::new();
 
     loop {
         tokio::select! {
+            _ = revalidate.tick() => {
+                if !still_authorized(&state, user_id, workspace_id).await {
+                    info!(user_id = %user_id, "WebSocket closed: membership revoked");
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+
             // Keepalive ping
             _ = ping_interval.tick() => {
                 if socket.send(Message::Ping(vec![1, 2, 3, 4].into())).await.is_err() {
@@ -248,25 +305,32 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, user_id: Uui
                 }
             }
 
-            // Engine events -> forward to client as JSON (only for owned flows)
+            // Engine events -> forward to client as JSON (only for flows of the workspace)
             event = event_rx.recv() => {
                 match event {
                     Ok(engine_event) => {
                         let flow_id = engine_event.flow_id();
-                        // Resolve ownership (cached per connection; fail closed).
-                        let owned = match ownership.get(&flow_id) {
-                            Some(&owned) => owned,
-                            None => {
-                                let owned = matches!(
-                                    state.storage.get_flow_owner(flow_id).await,
-                                    Ok(Some(owner)) if owner == user_id
-                                );
-                                ownership.insert(flow_id, owned);
-                                owned
+                        if !flow_in_workspace.contains_key(&flow_id) {
+                            let in_workspace = match state.storage.get_flow_workspace(flow_id).await {
+                                Ok(ws) => ws == workspace_id,
+                                Err(z8run_storage::StorageError::FlowNotFound(_)) => false,
+                                Err(_) => continue,
+                            };
+                            if flow_in_workspace.len() >= 4096 {
+                                flow_in_workspace.clear();
                             }
-                        };
-                        if !owned {
+                            flow_in_workspace.insert(flow_id, in_workspace);
+                        }
+                        if flow_in_workspace.get(&flow_id) != Some(&true) {
                             continue;
+                        }
+                        if !matches!(
+                            state.workspaces.get_workspace_role(workspace_id, user_id).await,
+                            Ok(Some(_))
+                        ) {
+                            info!(user_id = %user_id, "WebSocket closed: membership revoked");
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
                         }
                         let json = event_to_json(&engine_event);
                         let text = serde_json::to_string(&json).unwrap_or_default();

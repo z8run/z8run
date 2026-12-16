@@ -16,12 +16,15 @@ use tower::ServiceExt;
 use z8run_api::{build_router, state::AppState};
 use z8run_storage::credential_vault::{CredentialVault, PgCredentialVault, SqliteCredentialVault};
 use z8run_storage::postgres::PgStorage;
-use z8run_storage::repository::{ExecutionRepository, FlowRepository, UserRepository};
+use z8run_storage::repository::{
+    ExecutionRepository, FlowRepository, UserRepository, WorkspaceRepository,
+};
 use z8run_storage::sqlite::SqliteStorage;
 
 type Backends = (
     Arc<dyn FlowRepository>,
     Arc<dyn UserRepository>,
+    Arc<dyn WorkspaceRepository>,
     Arc<dyn ExecutionRepository>,
     Arc<dyn CredentialVault>,
 );
@@ -54,7 +57,7 @@ async fn backends() -> Backends {
             "test-vault-secret",
         ));
         eprintln!("hook_security: running on PostgreSQL ({database})");
-        return (pg.clone(), pg.clone(), pg, vault);
+        return (pg.clone(), pg.clone(), pg.clone(), pg, vault);
     }
 
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -65,7 +68,13 @@ async fn backends() -> Backends {
     let storage = Arc::new(SqliteStorage::from_pool(pool.clone()));
     storage.migrate().await.expect("migrate");
     let vault = Arc::new(SqliteCredentialVault::new(pool, "test-vault-secret"));
-    (storage.clone(), storage.clone(), storage, vault)
+    (
+        storage.clone(),
+        storage.clone(),
+        storage.clone(),
+        storage,
+        vault,
+    )
 }
 
 async fn test_app() -> (Router, Arc<AppState>) {
@@ -83,10 +92,11 @@ async fn test_app() -> (Router, Arc<AppState>) {
     std::env::set_var("Z8_HOOK_TIMEOUT_SECS", "1");
 
     // A single shared connection keeps the in-memory database alive.
-    let (flows, users, executions, vault) = backends().await;
+    let (flows, users, workspaces, executions, vault) = backends().await;
     let state = Arc::new(AppState::new(
         flows,
         users,
+        workspaces,
         executions,
         vault,
         "integration-test-jwt-secret".to_string(),
@@ -373,8 +383,13 @@ async fn hook_and_flow_ownership_security() {
     );
     // R-02: the history records it as stopped instead of running forever.
     let mut last_status = String::new();
+    let slow_ws = state.storage.get_flow_workspace(slow_id).await.unwrap();
     for _ in 0..40 {
-        let history = state.executions.get_history(slow_id, 1).await.unwrap();
+        let history = state
+            .executions
+            .get_history_in_workspace(slow_ws, slow_id, 1)
+            .await
+            .unwrap();
         last_status = history
             .first()
             .map(|e| e.status.clone())

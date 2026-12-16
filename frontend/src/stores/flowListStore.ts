@@ -2,6 +2,8 @@ import { flowsApi } from "@/api/flows";
 import type { FlowSummary } from "@/types/flow";
 import { create } from "zustand";
 
+let generation = 0;
+
 interface FlowListState {
   flows: FlowSummary[];
   loading: boolean;
@@ -10,6 +12,7 @@ interface FlowListState {
   fetchFlows: () => Promise<void>;
   createFlow: (name: string, description?: string) => Promise<string>;
   deleteFlow: (id: string) => Promise<void>;
+  reset: () => void;
 }
 
 export const useFlowListStore = create<FlowListState>((set, get) => ({
@@ -18,12 +21,13 @@ export const useFlowListStore = create<FlowListState>((set, get) => ({
   error: null,
 
   fetchFlows: async () => {
+    const g = generation;
     set({ loading: true, error: null });
     try {
       const res = await flowsApi.list();
-      set({ flows: res.flows, loading: false });
+      if (g === generation) set({ flows: res.flows, loading: false });
     } catch (err) {
-      set({ error: String(err), loading: false });
+      if (g === generation) set({ error: String(err), loading: false });
     }
   },
 
@@ -36,5 +40,9 @@ export const useFlowListStore = create<FlowListState>((set, get) => ({
   deleteFlow: async (id) => {
     await flowsApi.delete(id);
     set({ flows: get().flows.filter((f) => f.id !== id) });
+  },
+  reset: () => {
+    generation++;
+    set({ flows: [], loading: false, error: null });
   },
 }));

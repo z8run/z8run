@@ -8,13 +8,16 @@ pub mod auth;
 pub mod error;
 pub mod execution_recorder;
 pub mod hook_limits;
+pub mod integrations;
+pub mod oidc;
 pub mod rate_limit;
 pub mod routes;
 pub mod state;
 pub mod ui;
+pub mod workspace;
 pub mod ws;
 
-use axum::http::{header, HeaderValue, Method};
+use axum::http::{header, HeaderName, HeaderValue, Method};
 use axum::Router;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -62,8 +65,12 @@ fn build_cors_layer() -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
-        .allow_credentials(true)
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-z8-workspace"),
+        ])
+        .expose_headers([HeaderName::from_static("x-z8-workspace-mismatch")])
 }
 
 /// Builds the main application router.
@@ -71,20 +78,40 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // Initialize rate limiters from env vars
     rate_limit::init_rate_limiters();
 
-    // Protected API routes with JWT middleware + API rate limit
-    let protected_api = routes::api_routes().layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        auth::jwt_middleware,
-    ));
+    // Protected API routes: JWT (signed identity + live user) for all; flow and
+    // vault routes additionally need live workspace membership. Workspace
+    // management and the plugin palette only need the user session.
+    let workspace_api = routes::api_routes()
+        .merge(integrations::workspace_routes())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            workspace::workspace_middleware,
+        ))
+        .layer(axum::middleware::from_fn(auth::origin_guard));
+    let user_api = routes::user_routes()
+        .merge(workspace::workspace_routes())
+        .layer(axum::middleware::from_fn(auth::origin_guard));
+    let protected_api = workspace_api
+        .merge(user_api)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::jwt_middleware,
+        ));
 
-    // Auth routes: public (/register, /login) + protected (/me)
-    // Auth routes get stricter rate limiting
-    let auth_router = auth::auth_routes().merge(auth::auth_protected_routes().layer(
-        axum::middleware::from_fn_with_state(state.clone(), auth::jwt_middleware),
-    ));
+    // Auth routes: public (/register, /login) + protected (/me, /workspace).
+    // Cookie-authenticated mutations need an allowed Origin (CSRF); they get
+    // stricter rate limiting too.
+    let auth_router = auth::auth_routes()
+        .merge(
+            auth::auth_protected_routes().layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth::jwt_middleware,
+            )),
+        )
+        .layer(axum::middleware::from_fn(auth::origin_guard));
 
     // Public API routes (health, info) - no auth required
-    let public_api = routes::public_routes();
+    let public_api = routes::public_routes().merge(integrations::public_routes());
 
     let router = Router::new()
         .nest(

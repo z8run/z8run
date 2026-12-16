@@ -32,6 +32,36 @@ pub enum StorageError {
 
     #[error("Migration error: {0}")]
     Migration(String),
+
+    #[error("Conflict: {0}")]
+    Conflict(String),
+    #[error("Integration binding not found: {0}")]
+    IntegrationBindingNotFound(uuid::Uuid),
+
+    #[error("Integration key not found: {0}")]
+    IntegrationKeyNotFound(uuid::Uuid),
+}
+
+/// Username given to an OIDC-only user: `oidc-` + lowercase SHA-256 hex of
+/// `issuer + "\n" + subject`.
+pub fn oidc_username(issuer: &str, subject: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::digest(format!("{issuer}\n{subject}").as_bytes());
+    digest.iter().fold(String::from("oidc-"), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Maps a unique-constraint violation to `Conflict`, anything else to `Database`.
+pub(crate) fn conflict_or_db(e: sqlx::Error, what: &str) -> StorageError {
+    match &e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            StorageError::Conflict(what.to_string())
+        }
+        _ => e.into(),
+    }
 }
 
 impl From<sqlx::Error> for StorageError {

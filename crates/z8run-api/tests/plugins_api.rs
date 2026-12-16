@@ -27,6 +27,7 @@ async fn test_app() -> (Router, Arc<AppState>) {
     let state = Arc::new(AppState::new(
         storage.clone(),
         storage.clone(),
+        storage.clone(),
         storage,
         vault,
         "plugins-api-test-jwt-secret".to_string(),

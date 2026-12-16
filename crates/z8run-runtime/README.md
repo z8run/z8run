@@ -39,8 +39,7 @@ name = "out"
 type = "Object"
 
 [capabilities]
-network = false
-filesystem = false
+http_hosts = ["api.example.com"]
 memory_limit_mb = 64
 ```
 
@@ -72,31 +71,36 @@ z8run-runtime = "0.1"
 ```
 
 ```rust
-use z8run_runtime::{PluginRegistry, WasmSandbox};
+use std::path::Path;
+use z8run_runtime::PluginRegistry;
 
 // Scan plugins directory
 let mut registry = PluginRegistry::new("./data/plugins");
 registry.scan().await?;
 
 // List installed plugins
-for plugin in registry.list() {
+for plugin in registry.list().await {
     println!("{}: {}", plugin.manifest.name, plugin.manifest.version);
 }
 
-// Install a plugin
-registry.install_local("./my-plugin.wasm").await?;
+// Install a plugin without granting requested capabilities
+registry
+    .install_local(Path::new("./my-plugin.wasm"), &[], false)
+    .await?;
 ```
 
 ## Sandbox configuration
 
 ```rust
-use z8run_runtime::SandboxConfig;
+use std::time::Duration;
+use z8run_runtime::{PluginCapabilities, SandboxConfig};
 
 let config = SandboxConfig {
-    memory_limit_bytes: 256 * 1024 * 1024, // 256 MB
-    fuel_limit: Some(1_000_000),
-    capabilities: PluginCapabilities { network: false, filesystem: false, .. },
-    debug: false,
+    memory_limit: 256 * 1024 * 1024, // 256 MiB
+    fuel_limit: 1_000_000,
+    timeout: Duration::from_secs(5),
+    capabilities: PluginCapabilities { http_hosts: vec![], ..Default::default() },
+    debug_mode: false,
 };
 ```
 

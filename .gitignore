@@ -16,7 +16,6 @@ Thumbs.db
 
 # z8run data
 /data/
-/docs/
 *.db
 *.db-journal
 *.db-wal
@@ -33,7 +32,8 @@ Thumbs.db
 *.tsbuildinfo
 
 # Claude Code
-.claude/
+.claude/*
+!.claude/skills
 
 # Logs
 *.log
