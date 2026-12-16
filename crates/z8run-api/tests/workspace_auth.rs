@@ -671,6 +671,11 @@ async fn workspace_authorization() {
             "/api/v1/flows/import".to_string(),
             Some(json!({"flow": {"name": "x"}})),
         ),
+        (
+            "POST",
+            "/api/v1/mcp/tools".to_string(),
+            Some(json!({"serverUrl": "http://127.0.0.1:1/mcp"})),
+        ),
         ("GET", "/api/v1/vault".to_string(), None),
         (
             "POST",

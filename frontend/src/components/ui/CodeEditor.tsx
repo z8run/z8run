@@ -331,6 +331,7 @@ function FullscreenEditor({
   onClose,
   placeholder,
   nodeLabel,
+  ariaLabel,
 }: {
   code: string;
   language: CodeLanguage;
@@ -339,6 +340,7 @@ function FullscreenEditor({
   onClose: () => void;
   placeholder: string;
   nodeLabel?: string;
+  ariaLabel?: string;
 }) {
   // Close on Escape key
   useEffect(() => {
@@ -356,8 +358,11 @@ function FullscreenEditor({
     return [
       ...(Array.isArray(langExt) ? langExt : [langExt]),
       EditorView.lineWrapping,
+      ...(ariaLabel
+        ? [EditorView.contentAttributes.of({ "aria-label": ariaLabel })]
+        : []),
     ];
-  }, [language]);
+  }, [language, ariaLabel]);
 
   const handleChange = useCallback(
     (val: string) => onCodeChange(val),
@@ -481,6 +486,7 @@ interface CodeEditorProps {
   placeholder?: string;
   /** Optional node label shown in the fullscreen header */
   nodeLabel?: string;
+  ariaLabel?: string;
 }
 
 export function CodeEditor({
@@ -492,6 +498,7 @@ export function CodeEditor({
   maxHeight = "300px",
   placeholder = "// Write your code here...",
   nodeLabel,
+  ariaLabel,
 }: CodeEditorProps) {
   const [isFullscreen, setIsFullscreen] = useState(false);
 
@@ -500,6 +507,9 @@ export function CodeEditor({
     return [
       ...(Array.isArray(langExt) ? langExt : [langExt]),
       EditorView.lineWrapping,
+      ...(ariaLabel
+        ? [EditorView.contentAttributes.of({ "aria-label": ariaLabel })]
+        : []),
       EditorView.theme({
         ".cm-scroller": {
           minHeight,
@@ -507,7 +517,7 @@ export function CodeEditor({
         },
       }),
     ];
-  }, [language, minHeight, maxHeight]);
+  }, [language, minHeight, maxHeight, ariaLabel]);
 
   const handleChange = useCallback(
     (val: string) => {
@@ -528,6 +538,7 @@ export function CodeEditor({
           rightContent={
             <button
               type="button"
+              aria-label="Expand code editor"
               onClick={() => setIsFullscreen(true)}
               className="text-slate-600 hover:text-slate-300 transition-colors p-1
                 hover:bg-slate-800 rounded"
@@ -568,6 +579,7 @@ export function CodeEditor({
           onClose={() => setIsFullscreen(false)}
           placeholder={placeholder}
           nodeLabel={nodeLabel}
+          ariaLabel={ariaLabel}
         />
       )}
     </>

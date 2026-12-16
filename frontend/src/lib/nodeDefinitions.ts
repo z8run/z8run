@@ -22,6 +22,7 @@ import {
   MessageSquare,
   Mic,
   Phone,
+  Plug,
   Radio,
   Repeat,
   Scissors,
@@ -63,6 +64,7 @@ export const NODE_ICON_MAP: Record<
   Bot,
   Image,
   FileSpreadsheet,
+  Plug,
   Calculator,
   Layers,
   Phone,
@@ -190,6 +192,26 @@ export const NODE_DEFINITIONS: NodeDefinition[] = [
       headers: {},
       bodyPath: "req.body",
       timeout: 5000,
+    },
+  },
+
+  {
+    type: "mcp",
+    label: "MCP Tool",
+    category: "process",
+    icon: "Plug",
+    description: "Call a remote MCP tool over Streamable HTTP",
+    inputs: [{ id: "input", name: "Input", type: "any" }],
+    outputs: [
+      { id: "output", name: "Output", type: "any" },
+      { id: "error", name: "Error", type: "any" },
+    ],
+    defaultConfig: {
+      serverUrl: "",
+      bearerToken: "",
+      tool: "",
+      arguments: {},
+      timeoutMs: 30_000,
     },
   },
   {

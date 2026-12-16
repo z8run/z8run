@@ -10,7 +10,7 @@ use axum::{
 use rand::rngs::OsRng;
 use rand::RngCore;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -23,6 +23,8 @@ use z8run_core::node::{Node, PortType};
 use z8run_storage::credential_vault::CredentialVault;
 use z8run_storage::repository::{HookRoute, WorkspaceRole};
 
+static MCP_INSPECTOR_LIMIT: LazyLock<tokio::sync::Semaphore> =
+    LazyLock::new(|| tokio::sync::Semaphore::new(4));
 /// Mounts the workspace-scoped REST API routes (flows, vault). Mounted behind
 /// the JWT and live workspace-membership middlewares.
 pub fn api_routes() -> Router<Arc<AppState>> {
@@ -38,6 +40,7 @@ pub fn api_routes() -> Router<Arc<AppState>> {
         .route("/flows/{id}/export", get(export_flow))
         .route("/flows/{id}/executions", get(get_executions))
         .route("/flows/import", post(import_flow))
+        .route("/mcp/tools", post(list_mcp_tools))
         // Vault
         .route("/vault", get(list_credentials).post(store_credential))
         .route(
@@ -272,12 +275,10 @@ async fn create_flow(
     })))
 }
 
-/// Validates the structural shape of a canvas payload before it is stored.
+/// Validates canvas structure and sensitive node configuration before storage.
 ///
-/// Catches malformed data early with actionable errors instead of letting it
-/// degrade silently at execution time (nodes defaulting to `function`, edges
-/// being dropped). Structure only — node *types* are validated against the
-/// registry on import/execute, not here.
+/// Malformed nodes/edges fail with actionable errors instead of degrading at
+/// execution; MCP bearer credentials must be workspace vault references.
 fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
     if let Some(nodes) = payload.get("canvas_nodes") {
         let arr = nodes
@@ -299,16 +300,34 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
                 )));
             }
             let data = &node["data"];
-            let type_ok = data
+            let node_type = data
                 .get("type")
                 .or_else(|| data.get("nodeType"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty());
-            if !type_ok {
-                return Err(ApiError::bad_request(format!(
-                    "canvas node '{}' is missing a string 'data.type'",
-                    node["id"].as_str().unwrap_or("?")
-                )));
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(format!(
+                        "canvas node '{}' is missing a string 'data.type'",
+                        node["id"].as_str().unwrap_or("?")
+                    ))
+                })?;
+            if node_type == "mcp" {
+                if let Some(token) = data
+                    .get("config")
+                    .and_then(|config| config.get("bearerToken"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    if !token.is_empty() && !token.starts_with("vault:") {
+                        return Err(ApiError::bad_request(
+                            "MCP bearerToken must be empty or a workspace vault reference",
+                        ));
+                    }
+                    if token == "vault:" {
+                        return Err(ApiError::bad_request(
+                            "MCP bearerToken vault reference requires a credential key",
+                        ));
+                    }
+                }
             }
         }
     }
@@ -686,6 +705,66 @@ fn hook_route_urls(routes: &[HookRoute], flow_id: Uuid) -> Vec<serde_json::Value
             serde_json::json!({ "method": r.method, "path": hook_path })
         })
         .collect()
+}
+
+#[derive(serde::Deserialize)]
+struct McpToolsRequest {
+    #[serde(rename = "serverUrl")]
+    server_url: String,
+    #[serde(rename = "bearerToken")]
+    bearer_token: Option<String>,
+}
+
+/// POST /api/v1/mcp/tools — editor-only tool inspector for the MCP node.
+/// Errors never echo the token or the server URL.
+async fn list_mcp_tools(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
+    Json(req): Json<McpToolsRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    ctx.require_editor()?;
+    let Ok(_permit) = MCP_INSPECTOR_LIMIT.try_acquire() else {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "MCP tool discovery is busy" })),
+        )
+            .into_response());
+    };
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    let server_url = req.server_url.trim().to_string();
+    if server_url.is_empty() {
+        return Err(ApiError::bad_request("serverUrl is required"));
+    }
+    let bearer_token = match req.bearer_token.filter(|t| !t.is_empty()) {
+        Some(t) => match resolve_vault_refs(
+            serde_json::Value::String(t),
+            ctx.workspace_id,
+            &*state.vault,
+        )
+        .await?
+        {
+            serde_json::Value::String(t) if t.starts_with("vault:") => {
+                return Err(ApiError::bad_request("Vault credential not found"));
+            }
+            serde_json::Value::String(t) => Some(t),
+            _ => None,
+        },
+        None => None,
+    };
+    let target = z8run_core::mcp::McpTarget {
+        url: server_url,
+        bearer_token,
+        timeout: TIMEOUT,
+    };
+    let listed = z8run_core::mcp::list_tools(z8run_core::egress::client(), &target).await;
+    Ok(match listed {
+        Ok(tools) => Json(serde_json::json!({ "tools": tools })).into_response(),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    })
 }
 
 /// Recursively resolves `"vault:key-name"` references in a JSON value.
@@ -1884,6 +1963,7 @@ async fn import_flow(
         "llm",
         "loop",
         "mapper",
+        "mcp",
         "mqtt",
         "prompt-template",
         "sanitize",
@@ -1900,6 +1980,8 @@ async fn import_flow(
         "webhook-trigger",
         "whatsapp",
     ];
+
+    validate_canvas(flow_data)?;
 
     if let Some(canvas_nodes) = flow_data["canvas_nodes"].as_array() {
         let mut unknown_types: Vec<String> = Vec::new();
@@ -2018,6 +2100,24 @@ mod tests {
             "canvas_edges": [{"source": "n1"}]
         }))
         .is_err());
+    }
+    #[test]
+    fn mcp_bearer_token_must_use_a_vault_reference() {
+        let flow = |token: &str| {
+            json!({
+                "canvas_nodes": [{
+                    "id": "mcp-node",
+                    "data": {
+                        "type": "mcp",
+                        "config": { "bearerToken": token }
+                    }
+                }]
+            })
+        };
+
+        assert!(validate_canvas(&flow("plaintext-secret")).is_err());
+        assert!(validate_canvas(&flow("vault:mcp-token")).is_ok());
+        assert!(validate_canvas(&flow("")).is_ok());
     }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {

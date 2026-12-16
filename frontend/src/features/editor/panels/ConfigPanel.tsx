@@ -20,6 +20,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { McpToolPicker } from "./McpToolPicker";
 import { NodeTestPanel } from "./NodeTestPanel";
 
 const STATUS_BADGES: Record<
@@ -79,11 +80,13 @@ function renderRegistryField(
   desc: FieldDescriptor,
   value: unknown,
   onChange: (val: unknown) => void,
+  ariaLabel?: string,
 ): React.ReactNode {
   switch (desc.type) {
     case "select":
       return (
         <select
+          aria-label={ariaLabel}
           value={String(value ?? desc.defaultValue ?? "")}
           onChange={(e) => {
             const v = e.target.value;
@@ -104,6 +107,7 @@ function renderRegistryField(
     case "number":
       return (
         <input
+          aria-label={ariaLabel}
           type="number"
           value={Number(value ?? desc.defaultValue ?? 0)}
           onChange={(e) => onChange(Number(e.target.value))}
@@ -118,6 +122,7 @@ function renderRegistryField(
       return (
         <div className="flex items-center gap-1.5">
           <input
+            aria-label={ariaLabel}
             type="number"
             value={Number(value ?? desc.defaultValue ?? 0)}
             onChange={(e) => onChange(Number(e.target.value))}
@@ -137,6 +142,7 @@ function renderRegistryField(
     case "textarea": {
       const inner = (
         <textarea
+          aria-label={ariaLabel}
           value={String(value ?? "")}
           onChange={(e) => onChange(e.target.value)}
           placeholder={desc.placeholder}
@@ -160,6 +166,7 @@ function renderRegistryField(
       return (
         <label className="flex items-center gap-2 cursor-pointer">
           <input
+            aria-label={ariaLabel}
             type="checkbox"
             checked={Boolean(value)}
             onChange={(e) => onChange(e.target.checked)}
@@ -174,6 +181,8 @@ function renderRegistryField(
     case "vault":
       return (
         <VaultCredentialField
+          ariaLabel={ariaLabel}
+          vaultOnly={desc.vaultOnly}
           value={String(value ?? "")}
           onChange={(v) => onChange(v)}
           placeholder={desc.placeholder}
@@ -183,6 +192,7 @@ function renderRegistryField(
     default: {
       const inner = (
         <input
+          aria-label={ariaLabel}
           type="text"
           value={String(value ?? desc.defaultValue ?? "")}
           onChange={(e) => onChange(e.target.value)}
@@ -213,6 +223,7 @@ function SmartConfigField({
   onConfigChange,
   onBatchConfigChange,
   nodeLabel,
+  nodeId,
 }: {
   fieldKey: string;
   value: unknown;
@@ -222,6 +233,7 @@ function SmartConfigField({
   onConfigChange?: (key: string, val: unknown) => void;
   onBatchConfigChange?: (updates: Record<string, unknown>) => void;
   nodeLabel?: string;
+  nodeId?: string;
 }) {
   // ── Registry-driven rendering (handles ~60% of simple fields) ──
   // Skip fields that need complex custom logic
@@ -243,7 +255,18 @@ function SmartConfigField({
     "authToken",
     "voice",
     "statusCode",
+    "arguments",
+    "tool",
   ]);
+
+  const ariaLabel =
+    nodeType !== "mcp"
+      ? undefined
+      : fieldKey === "serverUrl"
+        ? "MCP server URL"
+        : fieldKey === "bearerToken"
+          ? "MCP bearer token"
+          : "MCP timeout in milliseconds";
 
   if (!COMPLEX_FIELDS.has(fieldKey)) {
     const desc = lookupField(nodeType, fieldKey);
@@ -257,10 +280,25 @@ function SmartConfigField({
             String(allConfig?.provider ?? nodeType),
           ),
         };
-        return renderRegistryField(resolvedDesc, value, onChange);
+        return renderRegistryField(resolvedDesc, value, onChange, ariaLabel);
       }
-      return renderRegistryField(desc, value, onChange);
+      return renderRegistryField(desc, value, onChange, ariaLabel);
     }
+  }
+  if (fieldKey === "tool" && nodeType === "mcp") {
+    return (
+      <McpToolPicker
+        key={nodeId}
+        serverUrl={String(allConfig?.serverUrl ?? "")}
+        bearerToken={String(allConfig?.bearerToken ?? "")}
+        selectedTool={String(value ?? "")}
+        argumentsValue={allConfig?.arguments}
+        onSelectTool={(tool) => onBatchConfigChange?.({ tool, arguments: {} })}
+        onArgumentsChange={(argumentsValue) =>
+          onConfigChange?.("arguments", argumentsValue)
+        }
+      />
+    );
   }
 
   // --- CODE EDITOR with language selector ---
@@ -2617,6 +2655,7 @@ export function ConfigPanel() {
             </div>
             <div className="space-y-2.5">
               {Object.entries(config).map(([key, value]) => {
+                if (nodeType === "mcp" && key === "arguments") return null;
                 // Hide language field when it's paired with a code field (handled by CodeEditor)
                 if (key === "language" && config.code !== undefined) {
                   return null;
@@ -2664,6 +2703,7 @@ export function ConfigPanel() {
                         fieldKey={key}
                         value={value}
                         nodeType={nodeType}
+                        nodeId={selectedNodeId}
                         onChange={(val) => handleConfigChange(key, val)}
                         allConfig={config}
                         onConfigChange={handleConfigChange}

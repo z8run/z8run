@@ -4,7 +4,9 @@
 
 use crate::error::{Z8Error, Z8Result};
 use crate::message::FlowMessage;
+use regex::Regex;
 use serde_json::Value;
+use std::sync::LazyLock;
 
 /// Validate that a string field is not empty.
 ///
@@ -231,6 +233,52 @@ pub fn error_output_with_context(
     vec![msg.derive(msg.source_node, "error", payload)]
 }
 
+static TEMPLATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{([^}]+)\}").expect("template regex is valid"));
+
+/// Replaces `{path}` placeholders with values from the input JSON.
+pub fn resolve_template(template: &str, data: &Value) -> String {
+    TEMPLATE_RE
+        .replace_all(template, |captures: &regex::Captures<'_>| {
+            match crate::utils::json_path::json_path_lookup(data, &captures[1]) {
+                Value::String(value) => value,
+                Value::Null => String::new(),
+                other => other.to_string().trim_matches('"').to_string(),
+            }
+        })
+        .into_owned()
+}
+
+/// Recursively resolves string templates, preserving JSON types for exact placeholders.
+pub fn resolve_template_value(value: &Value, data: &Value) -> Value {
+    match value {
+        Value::String(template) => {
+            if let Some(captures) = TEMPLATE_RE.captures(template).filter(|captures| {
+                captures
+                    .get(0)
+                    .is_some_and(|whole| whole.as_str() == template)
+            }) {
+                crate::utils::json_path::json_path_lookup(data, &captures[1])
+            } else {
+                Value::String(resolve_template(template, data))
+            }
+        }
+        Value::Array(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| resolve_template_value(value, data))
+                .collect(),
+        ),
+        Value::Object(values) => Value::Object(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), resolve_template_value(value, data)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +291,34 @@ mod tests {
             serde_json::json!({"data": "test"}),
             Uuid::nil(),
         )
+    }
+
+    #[test]
+    fn resolve_template_value_preserves_exact_placeholder_types() {
+        let data = serde_json::json!({
+            "payload": {
+                "count": 7,
+                "active": true,
+                "object": { "ok": true },
+                "name": "Ada"
+            }
+        });
+        let value = serde_json::json!({
+            "count": "{payload.count}",
+            "active": "{payload.active}",
+            "object": "{payload.object}",
+            "nested": ["hello {payload.name}", "{payload.missing}"]
+        });
+
+        assert_eq!(
+            resolve_template_value(&value, &data),
+            serde_json::json!({
+                "count": 7,
+                "active": true,
+                "object": { "ok": true },
+                "nested": ["hello Ada", null]
+            })
+        );
     }
 
     #[test]

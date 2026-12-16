@@ -273,3 +273,14 @@ export type PluginEntry = z.infer<typeof PluginEntrySchema>;
 export const PluginListSchema = z.looseObject({
   plugins: z.array(z.unknown()),
 });
+
+export const McpToolSchema = z.looseObject({
+  name: z.string().min(1),
+  description: z.string().optional(),
+  inputSchema: z.record(z.string(), z.unknown()),
+});
+export type McpTool = z.infer<typeof McpToolSchema>;
+
+export const McpToolsResponseSchema = z.looseObject({
+  tools: z.array(McpToolSchema),
+});

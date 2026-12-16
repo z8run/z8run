@@ -27,6 +27,7 @@ pub mod json_transform;
 pub mod llm;
 pub mod loop_node;
 pub mod mapper;
+pub mod mcp;
 pub mod mqtt;
 pub mod prompt_template;
 pub mod sanitize;
@@ -202,5 +203,9 @@ pub async fn register_builtin_nodes(engine: &FlowEngine) {
     // Data shaping nodes
     engine
         .register_node_type(Arc::new(mapper::MapperNodeFactory) as Arc<dyn NodeExecutorFactory>)
+        .await;
+    // Integration nodes
+    engine
+        .register_node_type(Arc::new(mcp::McpNodeFactory) as Arc<dyn NodeExecutorFactory>)
         .await;
 }

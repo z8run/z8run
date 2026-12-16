@@ -172,7 +172,7 @@ z8run is organized as a Rust workspace with focused crates:
 ```
 z8run/
 ├── crates/
-│   ├── z8run-core       # Flow engine, DAG validation, scheduler, 39 built-in nodes
+│   ├── z8run-core       # Flow engine, DAG validation, scheduler, 40 built-in nodes
 │   ├── z8run-storage    # SQLite / PostgreSQL persistence layer
 │   ├── z8run-runtime    # WASM plugin sandbox (wasmtime)
 │   └── z8run-api        # REST + WebSocket server (Axum)
@@ -280,8 +280,11 @@ outbound (egress) policy for flows, database node limits and webhook limits.
 | `DELETE` | `/api/v1/flows/{id}` | Delete a flow |
 | `POST` | `/api/v1/flows/{id}/start` | Start flow execution |
 | `POST` | `/api/v1/flows/{id}/stop` | Stop flow execution |
+| `POST` | `/api/v1/mcp/tools` | Discover MCP tools for the active workspace; editor/owner only; does not invoke tools |
 
 Flow updates must send the `expected_revision` returned by the latest list/detail response. A stale save returns `409` with `current_revision` and `updated_by`.
+
+MCP discovery accepts `{ "serverUrl": "https://…", "bearerToken": "vault:<key>" }`; an optional bearer token may also be supplied directly by API clients. The editor stores credentials as workspace vault references; endpoint URLs with userinfo are rejected. Discovery is capped at 1,000 tools and 1 MiB of tool-list response data.
 
 ### WebSocket
 
@@ -289,12 +292,12 @@ Connect to `ws://localhost:7700/ws/engine` to receive execution events as JSON m
 
 ## Built-in Nodes
 
-z8run ships with 39 built-in nodes (the authoritative list is the `register_node_type(...)` calls in `crates/z8run-core/src/nodes/mod.rs`):
+z8run ships with 40 built-in nodes (the authoritative list is the `register_node_type(...)` calls in `crates/z8run-core/src/nodes/mod.rs`):
 
 | Category | Nodes |
 |---|---|
 | **Input / Trigger** | HTTP In, Timer, Webhook (HMAC-SHA256 signature validation), Webhook Trigger, Cron Trigger |
-| **Process** | Function, JSON Transform (parse/stringify/extract), HTTP Request (outbound), Filter |
+| **Process** | Function, JSON Transform (parse/stringify/extract), HTTP Request (outbound), MCP Tool (Streamable HTTP), Filter |
 | **Output** | Debug, HTTP Response |
 | **Logic** | Switch (multi-rule routing), Delay |
 | **Control flow** | If/Else, Loop |
@@ -311,7 +314,7 @@ z8run ships with 39 built-in nodes (the authoritative list is the `register_node
 - [x] REST API (Axum 0.8)
 - [x] SQLite / PostgreSQL persistence
 - [x] Visual node editor (React Flow + Zustand + Tailwind)
-- [x] 39 built-in nodes (HTTP In/Out/Request, Debug, Function, Switch, Filter, Delay, Timer, Webhook, JSON Transform, Database, MQTT, CSV, Aggregator, Batch, Mapper, Sanitize, If/Else, Loop, triggers + 12 AI nodes)
+- [x] 40 built-in nodes (HTTP In/Out/Request, MCP Tool, Debug, Function, Switch, Filter, Delay, Timer, Webhook, JSON Transform, Database, MQTT, CSV, Aggregator, Batch, Mapper, Sanitize, If/Else, Loop, triggers + 12 AI nodes)
 - [x] Real-time WebSocket execution events
 - [x] Namespaced hook routes (`/hook/{flow_id}/{path}`)
 - [x] Smart config UI (dropdowns, password fields, code editors)

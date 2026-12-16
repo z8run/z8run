@@ -38,6 +38,8 @@ export interface FieldDescriptor {
   language?: string;
   /** For vault fields: suggested key name template (supports {provider} token) */
   suggestedKeyName?: string;
+  /** Whether a vault field must not offer raw manual entry. */
+  vaultOnly?: boolean;
   /** For checkboxes: description text */
   checkboxLabel?: string;
   /** Hint text shown below the input */
@@ -804,6 +806,38 @@ export const FIELD_REGISTRY: Record<FieldKey, FieldDescriptor> = {
     placeholder: "req.body",
     defaultValue: "req.body",
     mono: true,
+  },
+
+  // ─── MCP Tool ──────────────────────────────────────────────────
+  "mcp:serverUrl": {
+    type: "text",
+    placeholder: "https://mcp.example.com/mcp",
+    mono: true,
+    hint: "Private or in-cluster servers require Z8_EGRESS_ALLOW. Use the vault for credentials, not URL userinfo.",
+  },
+  "mcp:bearerToken": {
+    type: "vault",
+    vaultOnly: true,
+    placeholder: "Bearer token (optional)",
+    suggestedKeyName: "mcp-token",
+  },
+  "mcp:tool": {
+    type: "text",
+    placeholder: "Fetch tools to select one",
+  },
+  "mcp:arguments": {
+    type: "code-editor",
+    language: "json",
+    rows: 8,
+    placeholder: "{}",
+  },
+  "mcp:timeoutMs": {
+    type: "number-unit",
+    defaultValue: 30_000,
+    min: 1,
+    max: 300_000,
+    step: 1_000,
+    unit: "ms",
   },
 
   // ─── Webhook ───────────────────────────────────────────────────

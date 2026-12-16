@@ -14,23 +14,8 @@ use crate::engine::NodeExecutor;
 use crate::error::Z8Result;
 use crate::message::FlowMessage;
 use crate::node_factory;
-use crate::utils::node_helpers::require_non_empty;
+use crate::utils::node_helpers::{require_non_empty, resolve_template};
 use tracing::{info, warn};
-
-/// Regex for `{path.to.field}` placeholders in URLs.
-fn resolve_template(template: &str, data: &serde_json::Value) -> String {
-    let re = regex::Regex::new(r"\{([^}]+)\}").unwrap();
-    re.replace_all(template, |caps: &regex::Captures| {
-        let path = &caps[1];
-        let val = json_path_lookup(data, path);
-        match &val {
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Null => String::new(),
-            other => other.to_string().trim_matches('"').to_string(),
-        }
-    })
-    .to_string()
-}
 
 /// Returns a log-safe version of a URL for server-side logging: keeps only
 /// scheme + host + path, dropping the query string, fragment, and any

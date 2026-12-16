@@ -23,6 +23,10 @@ interface VaultCredentialFieldProps {
   placeholder?: string;
   /** Label hint for the vault key (e.g. "openai-api-key") */
   suggestedKeyName?: string;
+  /** Accessible name from the owning node field. */
+  ariaLabel?: string;
+  /** Prevents raw secret entry for fields that must use the workspace vault. */
+  vaultOnly?: boolean;
 }
 
 type Mode = "vault" | "manual";
@@ -32,9 +36,13 @@ export function VaultCredentialField({
   onChange,
   placeholder = "Enter value or select from Vault",
   suggestedKeyName = "",
+  ariaLabel,
+  vaultOnly = false,
 }: VaultCredentialFieldProps) {
   const isVaultRef = value.startsWith("vault:");
-  const [mode, setMode] = useState<Mode>(isVaultRef ? "vault" : "manual");
+  const [mode, setMode] = useState<Mode>(
+    vaultOnly || isVaultRef ? "vault" : "manual",
+  );
   const {
     keys: vaultKeys,
     loading,
@@ -100,7 +108,7 @@ export function VaultCredentialField({
           type="button"
           onClick={switchToVault}
           className={`flex items-center gap-1 px-2 py-0.5 rounded text-[10px] transition-colors ${
-            mode === "vault"
+            mode === "vault" || vaultOnly
               ? "bg-amber-900/40 text-amber-400 border border-amber-700/50"
               : "text-slate-500 hover:text-slate-300 border border-transparent"
           }`}
@@ -108,25 +116,32 @@ export function VaultCredentialField({
           <KeyRound size={10} />
           Vault
         </button>
-        <button
-          type="button"
-          onClick={switchToManual}
-          className={`flex items-center gap-1 px-2 py-0.5 rounded text-[10px] transition-colors ${
-            mode === "manual"
-              ? "bg-slate-700 text-slate-200 border border-slate-600"
-              : "text-slate-500 hover:text-slate-300 border border-transparent"
-          }`}
-        >
-          Manual
-        </button>
+        {!vaultOnly && (
+          <button
+            type="button"
+            onClick={switchToManual}
+            className={`flex items-center gap-1 px-2 py-0.5 rounded text-[10px] transition-colors ${
+              mode === "manual"
+                ? "bg-slate-700 text-slate-200 border border-slate-600"
+                : "text-slate-500 hover:text-slate-300 border border-transparent"
+            }`}
+          >
+            Manual
+          </button>
+        )}
       </div>
 
-      {mode === "vault" ? (
+      {vaultOnly || mode === "vault" ? (
         <div className="relative">
           {/* Selected vault key display */}
           <button
             type="button"
             onClick={() => setShowDropdown(!showDropdown)}
+            aria-label={
+              ariaLabel
+                ? `${ariaLabel}: ${selectedKey || "select from vault"}`
+                : undefined
+            }
             className={`${inputClass} flex items-center justify-between cursor-pointer text-left`}
           >
             <span className={selectedKey ? "text-amber-400" : "text-slate-500"}>
@@ -191,6 +206,7 @@ export function VaultCredentialField({
                       type="text"
                       value={newKeyName}
                       onChange={(e) => setNewKeyName(e.target.value)}
+                      aria-label={`${ariaLabel ?? "Credential"} key name`}
                       placeholder="Key name (e.g. openai-api-key)"
                       className="w-full bg-slate-900 border border-slate-600 rounded px-2 py-1
                         text-[11px] text-slate-200 font-mono focus:outline-none focus:border-z8-500"
@@ -200,6 +216,7 @@ export function VaultCredentialField({
                         type="password"
                         value={newKeyValue}
                         onChange={(e) => setNewKeyValue(e.target.value)}
+                        aria-label={`${ariaLabel ?? "Credential"} value`}
                         placeholder="Secret value"
                         className="flex-1 bg-slate-900 border border-slate-600 rounded px-2 py-1
                           text-[11px] text-slate-200 font-mono focus:outline-none focus:border-z8-500"
@@ -257,12 +274,18 @@ export function VaultCredentialField({
             type={showValue ? "text" : "password"}
             value={isVaultRef ? "" : value}
             onChange={(e) => onChange(e.target.value)}
+            aria-label={ariaLabel}
             placeholder={placeholder}
             className={inputClass}
           />
           <button
             type="button"
             onClick={() => setShowValue(!showValue)}
+            aria-label={
+              showValue
+                ? `Hide ${ariaLabel ?? "credential"}`
+                : `Show ${ariaLabel ?? "credential"}`
+            }
             className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 transition-colors"
           >
             {showValue ? <EyeOff size={12} /> : <Eye size={12} />}
@@ -270,6 +293,11 @@ export function VaultCredentialField({
         </div>
       )}
 
+      {vaultOnly && value && !isVaultRef && (
+        <p role="alert" className="text-[9px] text-amber-400">
+          Move this value to the workspace vault.
+        </p>
+      )}
       {/* Hint */}
       {mode === "vault" && (
         <div className="text-[9px] text-slate-600">
