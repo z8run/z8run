@@ -1296,7 +1296,7 @@ async fn apply_pg_v10(pool: &sqlx::PgPool) -> Result<(), StorageError> {
         return Ok(());
     }
     for stmt in &split_statements(PG_MIGRATION_V10) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *tx)
             .await
             .map_err(|e| StorageError::Migration(format!("V10 failed: {e}")))?;
@@ -1336,7 +1336,7 @@ async fn sqlite_v10_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Stora
         return Ok(());
     }
     for stmt in &split_statements(SQLITE_MIGRATION_V10) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *conn)
             .await
             .map_err(|e| StorageError::Migration(format!("V10 failed: {e}")))?;
@@ -1403,7 +1403,7 @@ async fn apply_pg_v11(pool: &sqlx::PgPool) -> Result<(), StorageError> {
         return Ok(());
     }
     for stmt in &split_statements(PG_MIGRATION_V11) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *tx)
             .await
             .map_err(|e| StorageError::Migration(format!("V11 failed: {e}")))?;
@@ -1443,7 +1443,7 @@ async fn sqlite_v11_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Stora
         return Ok(());
     }
     for stmt in &split_statements(SQLITE_MIGRATION_V11) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *conn)
             .await
             .map_err(|e| StorageError::Migration(format!("V11 failed: {e}")))?;
@@ -1514,7 +1514,7 @@ async fn apply_pg_v12(pool: &sqlx::PgPool) -> Result<(), StorageError> {
         return Ok(());
     }
     for stmt in &split_statements(PG_MIGRATION_V12) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *tx)
             .await
             .map_err(|e| StorageError::Migration(format!("V12 failed: {e}")))?;
@@ -1554,7 +1554,7 @@ async fn sqlite_v12_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Stora
         return Ok(());
     }
     for stmt in &split_statements(SQLITE_MIGRATION_V12) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *conn)
             .await
             .map_err(|e| StorageError::Migration(format!("V12 failed: {e}")))?;
