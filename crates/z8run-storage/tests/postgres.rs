@@ -497,6 +497,19 @@ async fn workspace_repository_registration_and_oidc_are_atomic() {
         pg.create_oidc_user(&issuer, "sub-2", &alice_email).await,
         Err(StorageError::Conflict(_))
     ));
+    assert_eq!(
+        pg.get_oidc_groups(&issuer, "sub-1").await.unwrap(),
+        Some(vec![])
+    );
+    let groups = vec!["eng".to_owned(), "ops".to_owned()];
+    pg.record_oidc_groups(&issuer, "sub-1", &groups, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        pg.get_oidc_groups(&issuer, "sub-1").await.unwrap(),
+        Some(groups)
+    );
+    assert_eq!(pg.get_oidc_groups(&issuer, "nobody").await.unwrap(), None);
     pg.link_oidc_identity(alice, &issuer, "sub-2")
         .await
         .unwrap();

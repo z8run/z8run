@@ -20,6 +20,10 @@ interface AuthFormLayoutProps {
   footerText: string;
   footerLinkText: string;
   footerLinkTo: string;
+  /** Hide the submit button (e.g. password sign-in disabled). Default true. */
+  showSubmit?: boolean;
+  /** Hide the footer link. Default true. */
+  showFooter?: boolean;
 }
 
 export function AuthFormLayout({
@@ -34,6 +38,8 @@ export function AuthFormLayout({
   footerText,
   footerLinkText,
   footerLinkTo,
+  showSubmit = true,
+  showFooter = true,
 }: AuthFormLayoutProps) {
   return (
     <div className="min-h-screen bg-slate-950 flex items-center justify-center">
@@ -61,28 +67,32 @@ export function AuthFormLayout({
 
           <form onSubmit={onSubmit} className="space-y-4">
             {children}
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-z8-600
+            {showSubmit && (
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-z8-600
                 hover:bg-z8-700 text-white text-sm font-medium rounded-lg transition-colors
                 disabled:opacity-60"
-            >
-              {loading ? (
-                <Loader2 size={16} className="animate-spin" />
-              ) : (
-                <Icon size={16} />
-              )}
-              {loading ? submitLoadingLabel : submitLabel}
-            </button>
+              >
+                {loading ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <Icon size={16} />
+                )}
+                {loading ? submitLoadingLabel : submitLabel}
+              </button>
+            )}
           </form>
 
-          <p className="mt-4 text-center text-xs text-slate-500">
-            {footerText}{" "}
-            <Link to={footerLinkTo} className="text-z8-400 hover:text-z8-300">
-              {footerLinkText}
-            </Link>
-          </p>
+          {showFooter && (
+            <p className="mt-4 text-center text-xs text-slate-500">
+              {footerText}{" "}
+              <Link to={footerLinkTo} className="text-z8-400 hover:text-z8-300">
+                {footerLinkText}
+              </Link>
+            </p>
+          )}
         </div>
       </div>
     </div>

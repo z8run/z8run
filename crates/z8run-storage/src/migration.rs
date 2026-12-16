@@ -1265,6 +1265,91 @@ async fn sqlite_v8_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Storag
     Ok(())
 }
 
+/// PostgreSQL V10: last-seen OIDC groups per identity.
+pub const PG_MIGRATION_V10: &str = r#"
+ALTER TABLE oidc_identities ADD COLUMN groups_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE oidc_identities ADD COLUMN groups_updated_at TIMESTAMPTZ NULL;
+"#;
+
+/// SQLite V10: last-seen OIDC groups per identity.
+pub const SQLITE_MIGRATION_V10: &str = r#"
+ALTER TABLE oidc_identities ADD COLUMN groups_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE oidc_identities ADD COLUMN groups_updated_at TEXT NULL;
+"#;
+
+/// Advisory lock key serializing concurrent PostgreSQL V10 runs.
+const PG_V10_LOCK: i64 = 0x7a38_7275_6e3a;
+
+/// Applies PostgreSQL V10 schema and its version row atomically.
+async fn apply_pg_v10(pool: &sqlx::PgPool) -> Result<(), StorageError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(PG_V10_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let applied: Option<(i32,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 10")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if applied.is_some() {
+        tx.rollback().await?;
+        return Ok(());
+    }
+    for stmt in &split_statements(PG_MIGRATION_V10) {
+        sqlx::query(stmt)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StorageError::Migration(format!("V10 failed: {e}")))?;
+    }
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (10, NOW())")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Applies SQLite V10 on one connection so schema and version commit together.
+async fn apply_sqlite_v10(pool: &sqlx::SqlitePool) -> Result<(), StorageError> {
+    let mut conn = pool.acquire().await?;
+    let applied: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 10")
+            .fetch_optional(&mut *conn)
+            .await?;
+    if applied.is_some() {
+        return Ok(());
+    }
+    let outcome = sqlite_v10_in_tx(&mut conn).await;
+    if outcome.is_err() && sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+        conn.close_on_drop();
+    }
+    outcome
+}
+
+async fn sqlite_v10_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), StorageError> {
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let applied: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 10")
+            .fetch_optional(&mut *conn)
+            .await?;
+    if applied.is_some() {
+        sqlx::query("ROLLBACK").execute(&mut *conn).await?;
+        return Ok(());
+    }
+    for stmt in &split_statements(SQLITE_MIGRATION_V10) {
+        sqlx::query(stmt)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| StorageError::Migration(format!("V10 failed: {e}")))?;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (10, ?1)")
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("COMMIT").execute(&mut *conn).await?;
+    Ok(())
+}
+
 /// Advisory lock key serializing concurrent PostgreSQL V9 runs.
 const PG_V9_LOCK: i64 = 0x7a38_7275_6e39;
 
@@ -1515,6 +1600,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
     apply_pg_v7(pool).await?;
     apply_pg_v8(pool).await?;
     apply_pg_v9(pool).await?;
+    apply_pg_v10(pool).await?;
 
     Ok(())
 }
@@ -1670,6 +1756,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
     apply_sqlite_v7(pool).await?;
     apply_sqlite_v8(pool).await?;
     apply_sqlite_v9(pool).await?;
+    apply_sqlite_v10(pool).await?;
 
     Ok(())
 }
@@ -1691,7 +1778,7 @@ mod integration_schema_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
 
         for table in [
             "integration_accounts",

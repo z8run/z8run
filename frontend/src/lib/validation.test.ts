@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { AuthProvidersSchema } from "./schemas";
 import {
   assertCreatedFlow,
   assertFlowList,
@@ -139,5 +140,26 @@ describe("schemas", () => {
     expect(entry.outputs).toEqual([]);
     expect(entry.defaultConfig).toEqual({});
     expect(PluginEntrySchema.safeParse({ type: "" }).success).toBe(false);
+  });
+});
+
+describe("auth providers", () => {
+  it("parses login modes", () => {
+    const parsed = AuthProvidersSchema.parse({
+      oidc_enabled: true,
+      local_enabled: false,
+      oidc_button_label: "Sign in with Keycloak",
+    });
+    expect(parsed.local_enabled).toBe(false);
+    expect(parsed.oidc_button_label).toBe("Sign in with Keycloak");
+  });
+
+  it("rejects a response without local_enabled", () => {
+    expect(() =>
+      AuthProvidersSchema.parse({
+        oidc_enabled: false,
+        oidc_button_label: null,
+      }),
+    ).toThrow();
   });
 });

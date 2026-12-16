@@ -32,6 +32,8 @@ export type AuthResponse = z.infer<typeof AuthResponseSchema>;
 
 export const AuthProvidersSchema = z.looseObject({
   oidc_enabled: z.boolean(),
+  local_enabled: z.boolean(),
+  oidc_button_label: z.string().nullable(),
 });
 export type AuthProviders = z.infer<typeof AuthProvidersSchema>;
 

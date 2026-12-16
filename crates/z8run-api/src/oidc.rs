@@ -29,6 +29,33 @@ pub struct OidcConfig {
     client_id: String,
     client_secret: String,
     redirect_uri: String,
+    extra_scopes: Vec<String>,
+    groups_claim: String,
+    only: bool,
+    button_label: String,
+}
+
+/// Raw optional login-mode settings (`Z8_OIDC_SCOPES`, `Z8_OIDC_GROUPS_CLAIM`,
+/// `Z8_OIDC_ONLY`, `Z8_OIDC_BUTTON_LABEL`).
+#[derive(Default)]
+pub struct OidcOptions {
+    pub scopes: Option<String>,
+    pub groups_claim: Option<String>,
+    pub only: Option<String>,
+    pub button_label: Option<String>,
+}
+
+/// How the login page offers sign-in methods.
+pub struct LoginMode {
+    pub only: bool,
+    pub button_label: String,
+}
+
+const DEFAULT_BUTTON_LABEL: &str = "Continue with single sign-on";
+const MAX_GROUPS: usize = 256;
+
+fn all_chars(value: &str, max: usize, allowed: impl Fn(char) -> bool) -> bool {
+    (1..=max).contains(&value.len()) && value.chars().all(allowed)
 }
 
 impl OidcConfig {
@@ -40,6 +67,12 @@ impl OidcConfig {
             std::env::var("Z8_OIDC_CLIENT_SECRET").ok(),
             std::env::var("Z8_OIDC_REDIRECT_URI").ok(),
             std::env::var("Z8_PUBLIC_BASE_URL").ok(),
+            OidcOptions {
+                scopes: std::env::var("Z8_OIDC_SCOPES").ok(),
+                groups_claim: std::env::var("Z8_OIDC_GROUPS_CLAIM").ok(),
+                only: std::env::var("Z8_OIDC_ONLY").ok(),
+                button_label: std::env::var("Z8_OIDC_BUTTON_LABEL").ok(),
+            },
         )
     }
 
@@ -49,12 +82,22 @@ impl OidcConfig {
         client_secret: Option<String>,
         redirect_uri: Option<String>,
         public_base_url: Option<String>,
+        options: OidcOptions,
     ) -> Result<Option<Self>> {
+        let only = options.only.as_deref().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
         if issuer.is_none()
             && client_id.is_none()
             && client_secret.is_none()
             && redirect_uri.is_none()
         {
+            if only {
+                bail!("Z8_OIDC_ONLY requires OIDC to be configured");
+            }
             return Ok(None);
         }
 
@@ -88,13 +131,90 @@ impl OidcConfig {
             bail!("Z8_OIDC_ISSUER must not contain a query or fragment");
         }
 
+        let extra_scopes: Vec<String> = options
+            .scopes
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        if extra_scopes.len() > 10 {
+            bail!("Z8_OIDC_SCOPES allows at most 10 scopes");
+        }
+        if let Some(bad) = extra_scopes.iter().find(|scope| {
+            !all_chars(scope, 64, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-' | '/')
+            })
+        }) {
+            bail!("Z8_OIDC_SCOPES contains an invalid scope: {bad}");
+        }
+        let groups_claim = options.groups_claim.unwrap_or_else(|| "groups".to_owned());
+        if !all_chars(&groups_claim, 64, |c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-')
+        }) {
+            bail!("Z8_OIDC_GROUPS_CLAIM must be 1-64 characters of letters, digits, _ . : -");
+        }
+        let button_label = match options.button_label {
+            Some(label) => {
+                let label = label.trim().to_owned();
+                if label.is_empty() || label.chars().count() > 64 {
+                    bail!("Z8_OIDC_BUTTON_LABEL must be 1-64 characters");
+                }
+                label
+            }
+            None => DEFAULT_BUTTON_LABEL.to_owned(),
+        };
+
         Ok(Some(Self {
             issuer,
             client_id,
             client_secret,
             redirect_uri,
+            extra_scopes,
+            groups_claim,
+            only,
+            button_label,
         }))
     }
+}
+
+/// Reads the groups claim from the payload of an already verified ID token.
+fn groups_from_id_token(raw_token: &str, claim: &str) -> Vec<String> {
+    use base64::Engine;
+    let Some(payload) = raw_token
+        .split('.')
+        .nth(1)
+        .and_then(|segment| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(segment)
+                .ok()
+        })
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(value) = payload.get(claim) else {
+        return Vec::new();
+    };
+    let items: Vec<&str> = match value {
+        serde_json::Value::String(single) => vec![single.as_str()],
+        serde_json::Value::Array(values) if values.iter().all(|v| v.is_string()) => {
+            values.iter().filter_map(|v| v.as_str()).collect()
+        }
+        _ => {
+            tracing::warn!(claim, "OIDC groups claim ignored: not a string array");
+            return Vec::new();
+        }
+    };
+    let mut groups: Vec<String> = items
+        .into_iter()
+        .filter(|group| (1..=256).contains(&group.chars().count()))
+        .map(str::to_owned)
+        .collect();
+    groups.sort();
+    groups.dedup();
+    groups.truncate(MAX_GROUPS);
+    groups
 }
 
 fn parse_secure_url(value: &str, name: &str) -> Result<Url> {
@@ -198,9 +318,19 @@ pub struct OidcIdentity {
     pub issuer: String,
     pub subject: String,
     pub email: String,
+    /// Last-seen IdP groups (sorted, deduplicated) from the verified ID token.
+    pub groups: Vec<String>,
 }
 
 impl OidcProvider {
+    /// Login-page behaviour configured by the operator.
+    pub fn login_mode(&self) -> LoginMode {
+        LoginMode {
+            only: self.config.only,
+            button_label: self.config.button_label.clone(),
+        }
+    }
+
     /// Discovers the configured issuer and pins its metadata/JWKS for token verification.
     #[allow(clippy::disallowed_methods)] // The OIDC library requires reqwest; this client is limited to the configured HTTPS issuer and never follows redirects.
     pub async fn discover(config: OidcConfig) -> Result<Self> {
@@ -226,7 +356,7 @@ impl OidcProvider {
     pub async fn authorization(&self, reauth: bool) -> OidcAuthorization {
         let client = self.provider.read().await.client.clone();
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let request = client
+        let mut request = client
             .authorize_url(
                 CoreAuthenticationFlow::AuthorizationCode,
                 CsrfToken::new_random,
@@ -235,6 +365,9 @@ impl OidcProvider {
             .add_scope(Scope::new("openid".to_owned()))
             .add_scope(Scope::new("email".to_owned()))
             .set_pkce_challenge(challenge);
+        for scope in &self.config.extra_scopes {
+            request = request.add_scope(Scope::new(scope.clone()));
+        }
         let request = if reauth {
             request.add_prompt(CoreAuthPrompt::Login)
         } else {
@@ -299,6 +432,7 @@ impl OidcProvider {
             issuer: self.config.issuer.clone(),
             subject: subject.to_owned(),
             email: email.to_owned(),
+            groups: groups_from_id_token(&id_token.to_string(), &self.config.groups_claim),
         })
     }
 
@@ -325,14 +459,112 @@ impl OidcProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::OidcConfig;
+    use super::{groups_from_id_token, OidcConfig, OidcOptions};
+    use base64::Engine;
+
+    fn config(options: OidcOptions) -> anyhow::Result<Option<OidcConfig>> {
+        OidcConfig::from_values(
+            Some("https://issuer.example".into()),
+            Some("client".into()),
+            Some("secret".into()),
+            Some("https://app.example/auth/oidc/callback".into()),
+            Some("https://app.example".into()),
+            options,
+        )
+    }
+
+    fn token(payload: serde_json::Value) -> String {
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        format!(
+            "{}.{}.sig",
+            encode(b"{}"),
+            encode(payload.to_string().as_bytes())
+        )
+    }
+
+    #[test]
+    fn login_mode_options_are_validated() {
+        let err = |options| config(options).err().unwrap().to_string();
+        let ok = config(OidcOptions::default()).unwrap().unwrap();
+        assert!(!ok.only);
+        assert_eq!(ok.groups_claim, "groups");
+        assert_eq!(ok.button_label, "Continue with single sign-on");
+
+        let scopes = |value: &str| OidcOptions {
+            scopes: Some(value.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            config(scopes("groups  profile"))
+                .unwrap()
+                .unwrap()
+                .extra_scopes,
+            ["groups", "profile"]
+        );
+        assert!(err(scopes("bad;scope")).contains("invalid scope"));
+        assert!(err(scopes(&"s ".repeat(11))).contains("at most 10"));
+        assert!(err(OidcOptions {
+            groups_claim: Some("bad claim".into()),
+            ..Default::default()
+        })
+        .contains("Z8_OIDC_GROUPS_CLAIM"));
+        assert!(err(OidcOptions {
+            button_label: Some("  ".into()),
+            ..Default::default()
+        })
+        .contains("Z8_OIDC_BUTTON_LABEL"));
+        assert!(
+            config(OidcOptions {
+                only: Some("true".into()),
+                button_label: Some("Sign in with Keycloak".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap()
+            .only
+        );
+        let no_oidc = OidcConfig::from_values(
+            None,
+            None,
+            None,
+            None,
+            None,
+            OidcOptions {
+                only: Some("1".into()),
+                ..Default::default()
+            },
+        );
+        assert!(no_oidc
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Z8_OIDC_ONLY requires OIDC to be configured"));
+    }
+
+    #[test]
+    fn groups_are_read_from_array_or_string_and_bounded() {
+        let groups = |payload| groups_from_id_token(&token(payload), "groups");
+        assert_eq!(
+            groups(serde_json::json!({"groups": ["b", "a", "a"]})),
+            ["a", "b"]
+        );
+        assert_eq!(groups(serde_json::json!({"groups": "solo"})), ["solo"]);
+        assert!(groups(serde_json::json!({"groups": [1, "a"]})).is_empty());
+        assert!(groups(serde_json::json!({"groups": {"a": 1}})).is_empty());
+        assert!(groups(serde_json::json!({})).is_empty());
+        assert!(groups_from_id_token("garbage", "groups").is_empty());
+        let many: Vec<String> = (0..300).map(|i| format!("g{i:03}")).collect();
+        let kept = groups(serde_json::json!({ "groups": many }));
+        assert_eq!(kept.len(), 256);
+        assert_eq!(kept[0], "g000");
+        assert!(groups(serde_json::json!({"groups": ["", "x".repeat(257)]})).is_empty());
+    }
 
     #[test]
     fn oidc_config_requires_complete_secure_provider_settings() {
-        assert!(OidcConfig::from_values(None, None, None, None, None)
-            .unwrap()
-            .is_none());
-        assert!(OidcConfig::from_values(
+        let from = |a, b, c, d, e| OidcConfig::from_values(a, b, c, d, e, OidcOptions::default());
+        assert!(from(None, None, None, None, None).unwrap().is_none());
+        assert!(from(
             Some("https://issuer.example".into()),
             Some("client".into()),
             None,
@@ -340,7 +572,7 @@ mod tests {
             Some("https://app.example".into()),
         )
         .is_err());
-        assert!(OidcConfig::from_values(
+        assert!(from(
             Some("http://issuer.example".into()),
             Some("client".into()),
             Some("secret".into()),
@@ -348,7 +580,7 @@ mod tests {
             Some("http://app.example".into()),
         )
         .is_err());
-        assert!(OidcConfig::from_values(
+        assert!(from(
             Some("https://issuer.example".into()),
             Some("client".into()),
             Some("secret".into()),
@@ -356,7 +588,7 @@ mod tests {
             Some("https://app.example".into()),
         )
         .is_err());
-        assert!(OidcConfig::from_values(
+        assert!(from(
             Some("http://localhost:7800".into()),
             Some("client".into()),
             Some("secret".into()),

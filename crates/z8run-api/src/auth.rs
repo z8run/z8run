@@ -348,6 +348,7 @@ async fn register(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<(HeaderMap, Json<AuthResponse>), ApiError> {
+    reject_if_oidc_only(&state)?;
     // Validate inputs
     if payload.email.is_empty() {
         return Err(ApiError::bad_request("Email cannot be empty"));
@@ -429,6 +430,7 @@ async fn login(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<LoginRequest>,
 ) -> Result<(HeaderMap, Json<AuthResponse>), ApiError> {
+    reject_if_oidc_only(&state)?;
     // Validate inputs
     if payload.email.is_empty() {
         return Err(ApiError::bad_request("Email cannot be empty"));
@@ -619,6 +621,8 @@ async fn switch_workspace_for_flow(
 #[derive(Serialize)]
 struct ProvidersResponse {
     oidc_enabled: bool,
+    local_enabled: bool,
+    oidc_button_label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -634,8 +638,11 @@ struct OidcCallbackQuery {
 }
 
 async fn oidc_providers(State(state): State<Arc<AppState>>) -> Json<ProvidersResponse> {
+    let mode = state.oidc.as_ref().map(|provider| provider.login_mode());
     Json(ProvidersResponse {
-        oidc_enabled: state.oidc.is_some(),
+        oidc_enabled: mode.is_some(),
+        local_enabled: !mode.as_ref().is_some_and(|mode| mode.only),
+        oidc_button_label: mode.map(|mode| mode.button_label),
     })
 }
 
@@ -791,6 +798,7 @@ async fn oidc_callback_inner(
             .await
             .map_err(|_| ApiError::unauthorized("OIDC authentication failed"))?;
         link_oidc_identity(state, user.id, &identity).await?;
+        record_groups(state, &identity).await?;
         Ok(Redirect::to(&attempt.return_to).into_response())
     } else {
         let identity = provider
@@ -798,6 +806,7 @@ async fn oidc_callback_inner(
             .await
             .map_err(|_| ApiError::unauthorized("OIDC authentication failed"))?;
         let user = resolve_oidc_login_user(state, &identity).await?;
+        record_groups(state, &identity).await?;
         let (workspace_id, role) =
             login_workspace_for_return(state, user.id, &attempt.return_to).await?;
         let (session_headers, _) = issue_session(state, &user, workspace_id, role)?;
@@ -874,6 +883,31 @@ async fn resolve_oidc_login_user(
             }
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+async fn record_groups(
+    state: &AppState,
+    identity: &crate::oidc::OidcIdentity,
+) -> Result<(), ApiError> {
+    state
+        .user_storage
+        .record_oidc_groups(
+            &identity.issuer,
+            &identity.subject,
+            &identity.groups,
+            chrono::Utc::now(),
+        )
+        .await?;
+    Ok(())
+}
+
+fn reject_if_oidc_only(state: &AppState) -> Result<(), ApiError> {
+    match &state.oidc {
+        Some(provider) if provider.login_mode().only => Err(ApiError::forbidden(
+            "Password sign-in is disabled; use single sign-on",
+        )),
+        _ => Ok(()),
     }
 }
 

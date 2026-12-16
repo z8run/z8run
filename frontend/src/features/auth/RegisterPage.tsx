@@ -1,3 +1,4 @@
+import { authService } from "@/api/auth";
 import { AuthFormLayout } from "@/components/ui/AuthFormLayout";
 import { loginUrl, safeReturnTo } from "@/lib/returnTo";
 import { formInputClass, formLabelClass } from "@/lib/styles";
@@ -13,6 +14,14 @@ export function RegisterPage() {
   const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [localEnabled, setLocalEnabled] = useState(true);
+
+  useEffect(() => {
+    void authService
+      .providers()
+      .then(({ local_enabled }) => setLocalEnabled(local_enabled))
+      .catch(() => setLocalEnabled(true));
+  }, []);
 
   useEffect(() => {
     if (user) navigate(returnTo, { replace: true });
@@ -39,49 +48,60 @@ export function RegisterPage() {
       footerText="Already have an account?"
       footerLinkText="Sign in"
       footerLinkTo={loginUrl(returnTo, "/login")}
+      showSubmit={localEnabled}
     >
-      <div>
-        <label htmlFor="register-email" className={formLabelClass}>
-          Email
-        </label>
-        <input
-          id="register-email"
-          type="email"
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          className={formInputClass}
-          placeholder="you@example.com"
-          required
-        />
-      </div>
-      <div>
-        <label htmlFor="register-username" className={formLabelClass}>
-          Username
-        </label>
-        <input
-          id="register-username"
-          type="text"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          className={formInputClass}
-          placeholder="username"
-          required
-        />
-      </div>
-      <div>
-        <label htmlFor="register-password" className={formLabelClass}>
-          Password
-        </label>
-        <input
-          id="register-password"
-          type="password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          className={formInputClass}
-          placeholder="••••••••"
-          required
-        />
-      </div>
+      {!localEnabled && (
+        <p className="text-sm text-slate-300">
+          Account registration is disabled. Use single sign-on from the sign-in
+          page.
+        </p>
+      )}
+      {localEnabled && (
+        <>
+          <div>
+            <label htmlFor="register-email" className={formLabelClass}>
+              Email
+            </label>
+            <input
+              id="register-email"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className={formInputClass}
+              placeholder="you@example.com"
+              required
+            />
+          </div>
+          <div>
+            <label htmlFor="register-username" className={formLabelClass}>
+              Username
+            </label>
+            <input
+              id="register-username"
+              type="text"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              className={formInputClass}
+              placeholder="username"
+              required
+            />
+          </div>
+          <div>
+            <label htmlFor="register-password" className={formLabelClass}>
+              Password
+            </label>
+            <input
+              id="register-password"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className={formInputClass}
+              placeholder="••••••••"
+              required
+            />
+          </div>
+        </>
+      )}
     </AuthFormLayout>
   );
 }

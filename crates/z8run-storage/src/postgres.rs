@@ -1251,6 +1251,45 @@ impl UserRepository for PgStorage {
         Ok(())
     }
 
+    async fn record_oidc_groups(
+        &self,
+        issuer: &str,
+        subject: &str,
+        groups: &[String],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        let json = serde_json::to_string(groups)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        sqlx::query(
+            "UPDATE oidc_identities SET groups_json = $3, groups_updated_at = $4 WHERE issuer = $1 AND subject = $2",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .bind(json)
+        .bind(at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_oidc_groups(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<Vec<String>>, StorageError> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT groups_json FROM oidc_identities WHERE issuer = $1 AND subject = $2",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(json,)| {
+            serde_json::from_str(&json).map_err(|e| StorageError::Serialization(e.to_string()))
+        })
+        .transpose()
+    }
+
     async fn get_user_by_oidc_identity(
         &self,
         issuer: &str,

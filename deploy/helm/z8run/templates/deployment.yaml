@@ -84,6 +84,22 @@ spec:
               value: {{ .Values.oidc.clientId | quote }}
             - name: Z8_OIDC_REDIRECT_URI
               value: {{ printf "%s/auth/oidc/callback" (trimSuffix "/" .Values.config.publicBaseUrl) | quote }}
+            {{- if .Values.oidc.only }}
+            - name: Z8_OIDC_ONLY
+              value: "true"
+            {{- end }}
+            {{- with .Values.oidc.buttonLabel }}
+            - name: Z8_OIDC_BUTTON_LABEL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.oidc.scopes }}
+            - name: Z8_OIDC_SCOPES
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.oidc.groupsClaim }}
+            - name: Z8_OIDC_GROUPS_CLAIM
+              value: {{ . | quote }}
+            {{- end }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
