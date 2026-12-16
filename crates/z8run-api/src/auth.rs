@@ -807,6 +807,10 @@ async fn oidc_callback_inner(
             .map_err(|_| ApiError::unauthorized("OIDC authentication failed"))?;
         let user = resolve_oidc_login_user(state, &identity).await?;
         record_groups(state, &identity).await?;
+        state
+            .workspaces
+            .reconcile_user_group_memberships(user.id, &identity.groups)
+            .await?;
         let (workspace_id, role) =
             login_workspace_for_return(state, user.id, &attempt.return_to).await?;
         let (session_headers, _) = issue_session(state, &user, workspace_id, role)?;

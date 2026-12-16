@@ -3,6 +3,7 @@ import { RegisterPage } from "@/features/auth/RegisterPage";
 import { EditorPage } from "@/features/editor/EditorPage";
 import { FlowListPage } from "@/features/flows/FlowListPage";
 import { VaultPage } from "@/features/vault/VaultPage";
+import { WorkspaceSettingsPage } from "@/features/workspace/WorkspaceSettingsPage";
 import { loginUrl } from "@/lib/returnTo";
 import { useAuthStore } from "@/stores/authStore";
 import { useEffect } from "react";
@@ -63,6 +64,14 @@ export function App() {
           element={
             <ProtectedRoute>
               <VaultPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/workspace/settings"
+          element={
+            <ProtectedRoute>
+              <WorkspaceSettingsPage />
             </ProtectedRoute>
           }
         />

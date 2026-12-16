@@ -90,6 +90,14 @@ pub fn workspace_routes() -> Router<Arc<AppState>> {
         .route("/workspaces", get(list_workspaces).post(create_workspace))
         .route("/workspaces/{id}/members", post(add_member))
         .route("/workspaces/{id}/members/{user_id}", delete(remove_member))
+        .route(
+            "/workspaces/{id}/group-mappings",
+            get(list_group_mappings).post(create_group_mapping),
+        )
+        .route(
+            "/workspaces/{id}/group-mappings/{mapping_id}",
+            delete(delete_group_mapping),
+        )
 }
 
 /// GET /api/v1/workspaces
@@ -197,4 +205,86 @@ async fn remove_member(
         .remove_workspace_member(workspace_id, user_id)
         .await?;
     Ok(Json(serde_json::json!({ "removed": user_id })))
+}
+
+/// GET /api/v1/workspaces/{id}/group-mappings
+async fn list_group_mappings(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(workspace_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_owner(&state, workspace_id, claims.sub).await?;
+    let mappings: Vec<_> = state
+        .workspaces
+        .list_group_mappings(workspace_id)
+        .await?
+        .into_iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id, "oidc_group": m.oidc_group, "role": m.role, "created_at": m.created_at,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "mappings": mappings })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateGroupMappingRequest {
+    oidc_group: String,
+    role: WorkspaceRole,
+}
+
+/// POST /api/v1/workspaces/{id}/group-mappings
+///
+/// Maps an OIDC group to `editor` or `viewer`; ownership is never granted
+/// by a group.
+async fn create_group_mapping(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(workspace_id): Path<Uuid>,
+    Json(payload): Json<CreateGroupMappingRequest>,
+) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), ApiError> {
+    require_owner(&state, workspace_id, claims.sub).await?;
+    if payload.role == WorkspaceRole::Owner {
+        return Err(ApiError::bad_request("Role must be 'editor' or 'viewer'"));
+    }
+    let group = payload.oidc_group.trim();
+    if group.is_empty() || group.chars().count() > 256 {
+        return Err(ApiError::bad_request("OIDC group must be 1-256 characters"));
+    }
+    let mapping = state
+        .workspaces
+        .create_group_mapping(workspace_id, group, payload.role, Some(claims.sub))
+        .await?;
+    state
+        .workspaces
+        .reconcile_workspace_group_memberships(workspace_id)
+        .await?;
+    Ok((
+        axum::http::StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": mapping.id,
+            "oidc_group": mapping.oidc_group,
+            "role": mapping.role,
+            "created_at": mapping.created_at,
+        })),
+    ))
+}
+
+/// DELETE /api/v1/workspaces/{id}/group-mappings/{mapping_id}
+async fn delete_group_mapping(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path((workspace_id, mapping_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_owner(&state, workspace_id, claims.sub).await?;
+    state
+        .workspaces
+        .delete_group_mapping(workspace_id, mapping_id)
+        .await?;
+    state
+        .workspaces
+        .reconcile_workspace_group_memberships(workspace_id)
+        .await?;
+    Ok(Json(serde_json::json!({ "removed": mapping_id })))
 }

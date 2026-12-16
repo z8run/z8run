@@ -56,6 +56,87 @@ pub struct WorkspaceMembership {
     pub role: WorkspaceRole,
 }
 
+/// How a membership was created. Reconciliation only touches `OidcGroup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MembershipSource {
+    Manual,
+    OidcGroup,
+}
+
+impl MembershipSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::OidcGroup => "oidc_group",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, StorageError> {
+        match s {
+            "manual" => Ok(Self::Manual),
+            "oidc_group" => Ok(Self::OidcGroup),
+            other => Err(StorageError::Serialization(format!(
+                "unknown membership source: {other}"
+            ))),
+        }
+    }
+}
+
+/// Grants `role` in a workspace to users whose OIDC groups include `oidc_group`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WorkspaceGroupMapping {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub oidc_group: String,
+    pub role: WorkspaceRole,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// One membership write decided by [`plan_group_memberships`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GroupMembershipChange {
+    Insert(Uuid, WorkspaceRole),
+    SetRole(Uuid, WorkspaceRole),
+    Delete(Uuid),
+}
+
+/// Reconciliation rule for one user. `existing` is the user's memberships
+/// `(workspace, role, source)`, `mappings` `(workspace, group, role)`. The
+/// desired role per workspace is the highest mapped role over the user's
+/// groups; `manual` memberships are never changed.
+pub(crate) fn plan_group_memberships(
+    existing: &[(Uuid, WorkspaceRole, MembershipSource)],
+    mappings: &[(Uuid, String, WorkspaceRole)],
+    groups: &[String],
+) -> Vec<GroupMembershipChange> {
+    let mut desired: std::collections::HashMap<Uuid, WorkspaceRole> = Default::default();
+    for (ws, group, role) in mappings {
+        if !groups.contains(group) {
+            continue;
+        }
+        let entry = desired.entry(*ws).or_insert(*role);
+        if *role == WorkspaceRole::Editor {
+            *entry = WorkspaceRole::Editor;
+        }
+    }
+    let mut changes = Vec::new();
+    for (ws, role) in &desired {
+        match existing.iter().find(|(w, _, _)| w == ws) {
+            None => changes.push(GroupMembershipChange::Insert(*ws, *role)),
+            Some((_, current, MembershipSource::OidcGroup)) if current != role => {
+                changes.push(GroupMembershipChange::SetRole(*ws, *role));
+            }
+            Some(_) => {}
+        }
+    }
+    for (ws, _, source) in existing {
+        if *source == MembershipSource::OidcGroup && !desired.contains_key(ws) {
+            changes.push(GroupMembershipChange::Delete(*ws));
+        }
+    }
+    changes
+}
+
 /// Workspace and membership persistence. Callers must authorize against
 /// `get_workspace_role` (live membership); the `*_in_workspace` methods trust
 /// the `workspace_id` they are given.
@@ -93,6 +174,46 @@ pub trait WorkspaceRepository: Send + Sync {
         &self,
         workspace_id: Uuid,
         user_id: Uuid,
+    ) -> Result<(), StorageError>;
+
+    /// Lists the OIDC group mappings of a workspace, oldest first.
+    async fn list_group_mappings(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<WorkspaceGroupMapping>, StorageError>;
+
+    /// Creates a mapping. `Conflict` when the group is already mapped in the
+    /// workspace. Callers must not pass `WorkspaceRole::Owner` (also rejected
+    /// by the schema).
+    async fn create_group_mapping(
+        &self,
+        workspace_id: Uuid,
+        oidc_group: &str,
+        role: WorkspaceRole,
+        created_by: Option<Uuid>,
+    ) -> Result<WorkspaceGroupMapping, StorageError>;
+
+    /// Deletes a mapping. `Conflict` is never returned; an unknown mapping is
+    /// `UserNotFound` (mapped to 404 by the API).
+    async fn delete_group_mapping(
+        &self,
+        workspace_id: Uuid,
+        mapping_id: Uuid,
+    ) -> Result<(), StorageError>;
+
+    /// Re-derives the user's group-sourced memberships from `groups`.
+    /// Manual memberships are never changed or deleted.
+    async fn reconcile_user_group_memberships(
+        &self,
+        user_id: Uuid,
+        groups: &[String],
+    ) -> Result<(), StorageError>;
+
+    /// Re-derives group-sourced memberships of one workspace for every
+    /// OIDC identity from its last-seen groups.
+    async fn reconcile_workspace_group_memberships(
+        &self,
+        workspace_id: Uuid,
     ) -> Result<(), StorageError>;
 }
 

@@ -1355,3 +1355,84 @@ async fn integration_receipt_queue_lease_and_concurrency() {
         O::Queued(_)
     ));
 }
+
+#[tokio::test]
+async fn group_mapping_reconciliation_matrix() {
+    let pg = pg_or_skip!();
+    let issuer = format!("https://idp.example/{}", Uuid::now_v7());
+    let ws_owner = owner(&pg).await;
+    let ws = personal_workspace_id(ws_owner);
+    let sso = pg
+        .create_oidc_user(
+            &issuer,
+            "s1",
+            &format!("{}@sso.example.com", Uuid::now_v7()),
+        )
+        .await
+        .unwrap()
+        .id;
+    let role = |u: Uuid| pg.get_workspace_role(ws, u);
+    let eng = vec!["eng".to_owned()];
+
+    // (a) a new mapping adds a viewer.
+    pg.create_group_mapping(ws, "eng", WorkspaceRole::Viewer, Some(ws_owner))
+        .await
+        .unwrap();
+    pg.reconcile_user_group_memberships(sso, &eng)
+        .await
+        .unwrap();
+    assert_eq!(role(sso).await.unwrap(), Some(WorkspaceRole::Viewer));
+    // Duplicate group in the same workspace conflicts.
+    assert!(matches!(
+        pg.create_group_mapping(ws, "eng", WorkspaceRole::Editor, None)
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+
+    // (b) a higher mapping upgrades to editor.
+    let ops = pg
+        .create_group_mapping(ws, "ops", WorkspaceRole::Editor, None)
+        .await
+        .unwrap();
+    let both = vec!["eng".to_owned(), "ops".to_owned()];
+    pg.reconcile_user_group_memberships(sso, &both)
+        .await
+        .unwrap();
+    assert_eq!(role(sso).await.unwrap(), Some(WorkspaceRole::Editor));
+
+    // (c) a manual owner is untouched, (d) a manual viewer is not upgraded.
+    pg.reconcile_user_group_memberships(ws_owner, &both)
+        .await
+        .unwrap();
+    assert_eq!(role(ws_owner).await.unwrap(), Some(WorkspaceRole::Owner));
+    let manual = owner(&pg).await;
+    pg.add_workspace_member(ws, manual, WorkspaceRole::Viewer)
+        .await
+        .unwrap();
+    pg.reconcile_user_group_memberships(manual, &both)
+        .await
+        .unwrap();
+    assert_eq!(role(manual).await.unwrap(), Some(WorkspaceRole::Viewer));
+
+    // (e) groups gone: the group-sourced membership is deleted, manual stays.
+    pg.reconcile_user_group_memberships(sso, &[]).await.unwrap();
+    pg.reconcile_user_group_memberships(manual, &[])
+        .await
+        .unwrap();
+    assert_eq!(role(sso).await.unwrap(), None);
+    assert_eq!(role(manual).await.unwrap(), Some(WorkspaceRole::Viewer));
+
+    // Workspace-wide reconcile uses last-seen groups and follows mapping deletes.
+    pg.record_oidc_groups(&issuer, "s1", &both, chrono::Utc::now())
+        .await
+        .unwrap();
+    pg.reconcile_workspace_group_memberships(ws).await.unwrap();
+    assert_eq!(role(sso).await.unwrap(), Some(WorkspaceRole::Editor));
+    pg.delete_group_mapping(ws, ops.id).await.unwrap();
+    pg.reconcile_workspace_group_memberships(ws).await.unwrap();
+    assert_eq!(role(sso).await.unwrap(), Some(WorkspaceRole::Viewer));
+    assert!(matches!(
+        pg.delete_group_mapping(ws, ops.id).await,
+        Err(StorageError::UserNotFound(_))
+    ));
+}
