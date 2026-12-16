@@ -109,7 +109,7 @@ credentials stored in the vault can't be decrypted.
 
 ### From Source
 
-**Requirements:** [Rust](https://rustup.rs/) 1.91+, Node.js 22+ and `npm` (for frontend)
+**Requirements:** [Rust](https://rustup.rs/) 1.94+, Node.js 22+ and `npm` (for frontend)
 
 ```bash
 git clone https://github.com/z8run/z8run.git
@@ -333,7 +333,7 @@ z8run ships with 39 built-in nodes (the authoritative list is the `register_node
 - [ ] Integration tests
 - [ ] MySQL storage adapter
 - [ ] Plugin marketplace
-- [ ] Helm chart for Kubernetes
+- [x] Helm chart for Kubernetes (`deploy/helm/z8run`, single replica)
 
 ## Contributing
 

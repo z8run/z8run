@@ -3,6 +3,7 @@ name = "z8run-api"
 description = "REST API, WebSocket server, JWT auth, and webhook engine for z8run - built on Axum"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

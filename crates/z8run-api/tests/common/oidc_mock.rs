@@ -192,6 +192,7 @@ fn unix_now() -> i64 {
 impl MockOidc {
     /// Serves the provider on `listener`. `issuer` is the exact string clients
     /// are configured with (and the `iss` of valid tokens).
+    #[allow(clippy::disallowed_methods)] // The mock client talks only to its local loopback server.
     pub async fn start(listener: tokio::net::TcpListener, issuer: String, cfg: MockConfig) -> Self {
         Url::parse(&cfg.redirect_uri).expect("redirect_uri must be a URL");
         let inner = Arc::new(Inner {

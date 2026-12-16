@@ -1,14 +1,29 @@
 # ============================================================
 # z8run – Multi-stage Docker build
-# Stage 1: Build Rust backend
-# Stage 2: Build React frontend
+# Stage 1: Build React frontend (embedded into the binary)
+# Stage 2: Build Rust backend
 # Stage 3: Minimal runtime image
 # ============================================================
 
-# ── Stage 1: Rust build ─────────────────────────────────────
-FROM rust:1.91-bookworm AS backend-builder
+# ── Stage 1: Frontend build ─────────────────────────────────
+FROM node:24-bookworm-slim AS frontend-builder
+
+WORKDIR /build/frontend
+
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm ci
+
+COPY frontend/ .
+RUN npm run build
+
+# ── Stage 2: Rust build ─────────────────────────────────────
+FROM rust:1.95-bookworm AS backend-builder
 
 WORKDIR /build
+
+# The UI is embedded into the binary (crates/z8run-api embed-ui).
+ARG Z8_FEATURES=embed-ui
+COPY --from=frontend-builder /build/frontend/dist /build/frontend/dist
 
 # Cache dependencies first
 COPY Cargo.toml Cargo.lock ./
@@ -25,7 +40,7 @@ RUN mkdir -p crates/z8run-core/src      && echo "" > crates/z8run-core/src/lib.r
     mkdir -p crates/z8run-runtime/src   && echo "" > crates/z8run-runtime/src/lib.rs && \
     mkdir -p bins/z8run-cli/src         && echo "fn main(){}" > bins/z8run-cli/src/main.rs
 
-RUN cargo build --release --bin z8run 2>/dev/null || true
+RUN cargo build --release --bin z8run --features "${Z8_FEATURES}" 2>/dev/null || true
 
 # Now copy real source and build
 COPY crates/ crates/
@@ -33,18 +48,7 @@ COPY bins/   bins/
 
 # Invalidate cargo cache for ALL crates (dummy libs must be recompiled)
 RUN find crates/ bins/ -name "*.rs" -exec touch {} + && \
-    cargo build --release --bin z8run
-
-# ── Stage 2: Frontend build ─────────────────────────────────
-FROM node:24-bookworm-slim AS frontend-builder
-
-WORKDIR /build/frontend
-
-COPY frontend/package.json frontend/package-lock.json* ./
-RUN npm ci
-
-COPY frontend/ .
-RUN npm run build
+    cargo build --release --bin z8run --features "${Z8_FEATURES}"
 
 # ── Stage 3: Runtime ────────────────────────────────────────
 FROM debian:bookworm-slim AS runtime
@@ -57,15 +61,12 @@ RUN apt-get update && \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root user
-RUN groupadd -r z8run && useradd -r -g z8run -m z8run
+RUN groupadd -r -g 10001 z8run && useradd -r -u 10001 -g z8run -m z8run
 
 WORKDIR /app
 
 # Copy binary
 COPY --from=backend-builder /build/target/release/z8run /app/z8run
-
-# Copy frontend build
-COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 
 # Data directory
 RUN mkdir -p /app/data /app/data/plugins && chown -R z8run:z8run /app

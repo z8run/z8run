@@ -235,6 +235,7 @@ fn nonce(n: u32) -> String {
     format!("{n:032x}")
 }
 
+#[allow(clippy::too_many_arguments)] // The helper assembles the full signed ingress request.
 async fn post_ingress(
     app: &Router,
     binding: &str,

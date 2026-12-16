@@ -100,6 +100,9 @@ pub trait WorkspaceRepository: Send + Sync {
 /// Implemented for both SQLite and PostgreSQL.
 #[async_trait::async_trait]
 pub trait FlowRepository: Send + Sync {
+    /// Cheap connectivity check used by the readiness probe.
+    async fn ping(&self) -> Result<(), StorageError>;
+
     /// Creates or updates a flow inside a workspace. An existing flow with
     /// the same id in another workspace is never overwritten or reassigned
     /// (`FlowNotFound`). `created_by` is attribution stored on insert only.
@@ -150,6 +153,7 @@ pub trait FlowRepository: Send + Sync {
     ) -> Result<Option<Flow>, StorageError>;
 
     /// Links a connector account and source to a flow, then creates its first active key.
+    #[allow(clippy::too_many_arguments)]
     async fn create_integration_binding(
         &self,
         workspace_id: Uuid,

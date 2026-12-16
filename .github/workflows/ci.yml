@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "feat/**"]
   # Manual runs (Actions -> CI -> Run workflow, or gh workflow run ci.yml),
   # since pushes to main don't trigger CI.
   workflow_dispatch:
@@ -169,3 +169,30 @@ jobs:
       - name: Type check & build
         working-directory: frontend
         run: npm run build
+
+  # Helm chart: lint, render, validate against Kubernetes schemas
+  helm:
+    name: Helm
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.2
+
+      - name: Lint
+        run: helm lint deploy/helm/z8run --set existingSecret=ci
+
+      - name: Render
+        run: >
+          helm template z8run deploy/helm/z8run
+          --set existingSecret=ci
+          --set ingress.enabled=true --set ingress.host=z8run.example.com
+          > /tmp/z8run.yaml
+
+      - name: Validate (kubeconform)
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
+          ./kubeconform -strict -summary /tmp/z8run.yaml

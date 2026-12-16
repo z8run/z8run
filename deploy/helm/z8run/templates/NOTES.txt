@@ -1,0 +1,15 @@
+z8run is installed as a single replica (state is held in memory; see docs/decisions/0003).
+
+Secret "{{ .Values.existingSecret }}" must contain Z8_JWT_SECRET and Z8_VAULT_SECRET
+(plus Z8_DB_URL for PostgreSQL, Z8_OIDC_CLIENT_SECRET for SSO). Without Z8_DB_URL
+the server uses SQLite under /app/data, which needs persistence.enabled=true.
+
+Outbound requests use the strict egress policy: in-cluster targets must be listed
+in config.egressAllow (Z8_EGRESS_ALLOW).
+{{- if .Values.ingress.enabled }}
+
+Open https://{{ .Values.ingress.host }}/ (set config.publicBaseUrl to the same origin).
+{{- else }}
+
+Reach the UI with: kubectl port-forward svc/{{ include "z8run.fullname" . }} 7700:{{ .Values.service.port }}
+{{- end }}

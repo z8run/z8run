@@ -72,6 +72,7 @@ pub fn user_routes() -> Router<Arc<AppState>> {
 pub fn public_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/health", get(health_check))
+        .route("/ready", get(readiness_check))
         .route("/info", get(server_info))
 }
 
@@ -87,6 +88,22 @@ pub fn hook_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/{flow_id}", axum::routing::any(hook_handler))
         .route("/{flow_id}/{*path}", axum::routing::any(hook_handler))
+}
+
+/// GET /api/v1/ready — 200 only while the database answers.
+async fn readiness_check(
+    State(state): State<Arc<AppState>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    match state.storage.ping().await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"status": "ready"}))),
+        Err(e) => {
+            warn!("readiness check failed: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"status": "unavailable"})),
+            )
+        }
+    }
 }
 
 /// GET /api/v1/health

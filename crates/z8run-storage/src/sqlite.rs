@@ -13,6 +13,19 @@ use crate::repository::{
 };
 use crate::{conflict_or_db, oidc_username, StorageError};
 
+#[derive(sqlx::FromRow)]
+struct SqliteExecutionHistoryRow {
+    id: String,
+    flow_id: String,
+    trace_id: String,
+    status: String,
+    started_at: String,
+    completed_at: Option<String>,
+    duration_ms: Option<i64>,
+    error: Option<String>,
+    node_logs: String,
+}
+
 /// SQLite-backed storage for flows and executions.
 #[derive(Clone)]
 pub struct SqliteStorage {
@@ -54,42 +67,41 @@ impl SqliteStorage {
         let flow_id_str = flow_id.to_string();
         let limit_i64 = limit as i64;
 
-        let rows: Vec<(String, String, String, String, String, Option<String>, Option<i64>, Option<String>, String)> =
-            sqlx::query_as(
-                r#"
+        let rows: Vec<SqliteExecutionHistoryRow> = sqlx::query_as(
+            r#"
                 SELECT id, flow_id, trace_id, status, started_at, completed_at, duration_ms, error, node_logs
                 FROM executions
                 WHERE flow_id = ?1
                 ORDER BY started_at DESC
                 LIMIT ?2
                 "#,
-            )
-            .bind(&flow_id_str)
-            .bind(limit_i64)
-            .fetch_all(&self.pool)
-            .await?;
+        )
+        .bind(&flow_id_str)
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await?;
 
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
             let record = ExecutionRecord {
-                id: Uuid::parse_str(&row.0)
+                id: Uuid::parse_str(&row.id)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?,
-                flow_id: Uuid::parse_str(&row.1)
+                flow_id: Uuid::parse_str(&row.flow_id)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?,
-                trace_id: Uuid::parse_str(&row.2)
+                trace_id: Uuid::parse_str(&row.trace_id)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?,
-                status: row.3.clone(),
-                started_at: chrono::DateTime::parse_from_rfc3339(&row.4)
+                status: row.status,
+                started_at: chrono::DateTime::parse_from_rfc3339(&row.started_at)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?
                     .with_timezone(&chrono::Utc),
-                completed_at: row.5.as_ref().and_then(|s| {
+                completed_at: row.completed_at.as_ref().and_then(|s| {
                     chrono::DateTime::parse_from_rfc3339(s)
                         .ok()
                         .map(|dt| dt.with_timezone(&chrono::Utc))
                 }),
-                duration_ms: row.6.map(|v| v as u64),
-                error: row.7.clone(),
-                node_logs: serde_json::from_str(&row.8).unwrap_or_default(),
+                duration_ms: row.duration_ms.map(|v| v as u64),
+                error: row.error,
+                node_logs: serde_json::from_str(&row.node_logs).unwrap_or_default(),
             };
             records.push(record);
         }
@@ -100,6 +112,14 @@ impl SqliteStorage {
 
 #[async_trait::async_trait]
 impl FlowRepository for SqliteStorage {
+    async fn ping(&self) -> Result<(), StorageError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| StorageError::Database(e.to_string()))
+    }
+
     async fn save_flow_in_workspace(
         &self,
         workspace_id: Uuid,
@@ -1134,6 +1154,7 @@ impl ExecutionRepository for SqliteStorage {
 
 type UserRow = (String, String, String, String, String, String, String);
 
+// The projection is a compile-time constant; callers only add fixed table filters.
 const USER_COLUMNS: &str =
     "id, email, username, COALESCE(password_hash, ''), roles, created_at, updated_at";
 
@@ -1340,12 +1361,13 @@ impl UserRepository for SqliteStorage {
     }
 
     async fn get_user_by_id(&self, id: Uuid) -> Result<UserRecord, StorageError> {
-        let row: UserRow =
-            sqlx::query_as(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?1"))
-                .bind(id.to_string())
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or(StorageError::UserNotFound(id.to_string()))?;
+        let row: UserRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {USER_COLUMNS} FROM users WHERE id = ?1"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StorageError::UserNotFound(id.to_string()))?;
         user_record(row)
     }
 
@@ -1359,9 +1381,9 @@ impl UserRepository for SqliteStorage {
     }
 
     async fn get_user_by_email(&self, email: &str) -> Result<UserRecord, StorageError> {
-        let row: UserRow = sqlx::query_as(&format!(
+        let row: UserRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS} FROM users WHERE email = ?1"
-        ))
+        )))
         .bind(email)
         .fetch_optional(&self.pool)
         .await?
@@ -1370,9 +1392,9 @@ impl UserRepository for SqliteStorage {
     }
 
     async fn get_user_by_username(&self, username: &str) -> Result<UserRecord, StorageError> {
-        let row: UserRow = sqlx::query_as(&format!(
+        let row: UserRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS} FROM users WHERE username = ?1"
-        ))
+        )))
         .bind(username)
         .fetch_optional(&self.pool)
         .await?
@@ -1397,6 +1419,14 @@ mod tests {
             .await
             .expect("run migrations");
         SqliteStorage::from_pool(pool)
+    }
+
+    #[tokio::test]
+    async fn ping_reflects_pool_state() {
+        let storage = memory_storage().await;
+        assert!(storage.ping().await.is_ok());
+        storage.pool.close().await;
+        assert!(storage.ping().await.is_err());
     }
 
     /// Registers a local user (with personal workspace) and returns its id.
@@ -1766,7 +1796,10 @@ mod tests {
 
     async fn scalar(pool: &SqlitePool, sql: &str) -> String {
         use sqlx::Row;
-        let row = sqlx::query(sql).fetch_one(pool).await.unwrap();
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_one(pool)
+            .await
+            .unwrap();
         row.try_get::<Option<String>, _>(0)
             .or_else(|_| {
                 row.try_get::<Option<i64>, _>(0)

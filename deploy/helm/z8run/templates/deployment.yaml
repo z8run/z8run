@@ -1,0 +1,135 @@
+{{- if .Values.oidc.enabled }}
+{{- if not (and .Values.config.publicBaseUrl .Values.oidc.issuer .Values.oidc.clientId) }}
+{{- fail "oidc.enabled requires config.publicBaseUrl, oidc.issuer and oidc.clientId" }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "z8run.fullname" . }}
+  labels:
+    {{- include "z8run.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  # In-memory engine state assumes one process per database (ADR 0003).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "z8run.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "z8run.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "z8run.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: z8run
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 7700
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: {{ required "existingSecret is required" .Values.existingSecret }}
+          env:
+            - name: Z8_PORT
+              value: "7700"
+            - name: Z8_BIND
+              value: "0.0.0.0"
+            - name: Z8_DATA_DIR
+              value: /app/data
+            {{- with .Values.config.logLevel }}
+            - name: Z8_LOG_LEVEL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.publicBaseUrl }}
+            - name: Z8_PUBLIC_BASE_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.corsOrigins }}
+            - name: Z8_CORS_ORIGINS
+              value: {{ . | quote }}
+            {{- end }}
+            - name: Z8_COOKIE_SECURE
+              value: {{ .Values.config.cookieSecure | quote }}
+            - name: Z8_TRUST_PROXY
+              value: {{ .Values.config.trustProxy | quote }}
+            {{- with .Values.config.trustedProxies }}
+            - name: Z8_TRUSTED_PROXIES
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.egressPolicy }}
+            - name: Z8_EGRESS_POLICY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.egressAllow }}
+            - name: Z8_EGRESS_ALLOW
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.oidc.enabled }}
+            - name: Z8_OIDC_ISSUER
+              value: {{ .Values.oidc.issuer | quote }}
+            - name: Z8_OIDC_CLIENT_ID
+              value: {{ .Values.oidc.clientId | quote }}
+            - name: Z8_OIDC_REDIRECT_URI
+              value: {{ printf "%s/auth/oidc/callback" (trimSuffix "/" .Values.config.publicBaseUrl) | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /api/v1/ready
+              port: http
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.persistence.enabled }}
+            - name: data
+              mountPath: /app/data
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.persistence.enabled }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "z8run.claimName" . }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

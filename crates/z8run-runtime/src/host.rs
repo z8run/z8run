@@ -231,10 +231,7 @@ fn fetch(caller: &mut Caller<'_, StoreState>, request_bytes: &[u8]) -> Value {
     let url_text = url.as_str().to_owned();
     let credentials = host_context.credentials.clone();
     let response = host_context.runtime.block_on(async move {
-        let mut builder = client
-            .request(method, &url_text)
-            .map_err(|error| error)?
-            .timeout(timeout);
+        let mut builder = client.request(method, &url_text)?.timeout(timeout);
         for (name, value) in headers {
             builder = builder.header(name, value);
         }
@@ -278,7 +275,7 @@ fn has_userinfo(raw: &str, url: &Url) -> bool {
         || url.password().is_some()
         || raw
             .split_once("://")
-            .and_then(|(_, remainder)| remainder.split(|ch| matches!(ch, '/' | '?' | '#')).next())
+            .and_then(|(_, remainder)| remainder.split(['/', '?', '#']).next())
             .is_some_and(|authority| authority.contains('@'))
 }
 
