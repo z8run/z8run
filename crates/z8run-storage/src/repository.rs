@@ -100,6 +100,9 @@ pub trait WorkspaceRepository: Send + Sync {
 /// Implemented for both SQLite and PostgreSQL.
 #[async_trait::async_trait]
 pub trait FlowRepository: Send + Sync {
+    /// Cheap connectivity check used by the readiness probe.
+    async fn ping(&self) -> Result<(), StorageError>;
+
     /// Creates or updates a flow inside a workspace. An existing flow with
     /// the same id in another workspace is never overwritten or reassigned
     /// (`FlowNotFound`). `created_by` is attribution stored on insert only.

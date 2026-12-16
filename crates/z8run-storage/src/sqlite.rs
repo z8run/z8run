@@ -100,6 +100,14 @@ impl SqliteStorage {
 
 #[async_trait::async_trait]
 impl FlowRepository for SqliteStorage {
+    async fn ping(&self) -> Result<(), StorageError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| StorageError::Database(e.to_string()))
+    }
+
     async fn save_flow_in_workspace(
         &self,
         workspace_id: Uuid,
@@ -1397,6 +1405,14 @@ mod tests {
             .await
             .expect("run migrations");
         SqliteStorage::from_pool(pool)
+    }
+
+    #[tokio::test]
+    async fn ping_reflects_pool_state() {
+        let storage = memory_storage().await;
+        assert!(storage.ping().await.is_ok());
+        storage.pool.close().await;
+        assert!(storage.ping().await.is_err());
     }
 
     /// Registers a local user (with personal workspace) and returns its id.

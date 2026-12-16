@@ -333,7 +333,7 @@ z8run ships with 39 built-in nodes (the authoritative list is the `register_node
 - [ ] Integration tests
 - [ ] MySQL storage adapter
 - [ ] Plugin marketplace
-- [ ] Helm chart for Kubernetes
+- [x] Helm chart for Kubernetes (`deploy/helm/z8run`, single replica)
 
 ## Contributing
 

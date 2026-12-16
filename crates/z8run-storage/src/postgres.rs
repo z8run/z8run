@@ -91,6 +91,14 @@ impl PgStorage {
 
 #[async_trait::async_trait]
 impl FlowRepository for PgStorage {
+    async fn ping(&self) -> Result<(), StorageError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| StorageError::Database(e.to_string()))
+    }
+
     async fn save_flow_in_workspace(
         &self,
         workspace_id: Uuid,

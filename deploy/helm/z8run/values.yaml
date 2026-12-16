@@ -1,0 +1,78 @@
+image:
+  repository: ghcr.io/qtilabs/z8run
+  tag: "" # defaults to the chart appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# z8run keeps engine state in memory; see docs/decisions/0003. Fixed at 1.
+replicaCount: 1
+
+# Required. Existing Secret holding Z8_JWT_SECRET and Z8_VAULT_SECRET, and
+# optionally Z8_DB_URL (PostgreSQL) and Z8_OIDC_CLIENT_SECRET. Loaded with
+# envFrom so credentials never appear in values.
+existingSecret: ""
+
+config:
+  logLevel: info
+  publicBaseUrl: "" # e.g. https://z8run.example.com
+  corsOrigins: ""
+  cookieSecure: true
+  trustProxy: true
+  trustedProxies: ""
+  egressPolicy: strict
+  egressAllow: "" # in-cluster targets (hosts/IPs/CIDRs) must be listed here
+
+oidc:
+  enabled: false
+  issuer: ""
+  clientId: "" # client secret comes from existingSecret (Z8_OIDC_CLIENT_SECRET)
+
+extraEnv: []
+
+persistence:
+  enabled: true
+  size: 5Gi
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  existingClaim: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+service:
+  type: ClusterIP
+  port: 7700
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: ""
+  tls:
+    secretName: ""
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+serviceAccount:
+  create: true
+  name: ""
