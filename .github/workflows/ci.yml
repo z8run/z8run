@@ -1,10 +1,10 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
-    branches: [main, "feat/**"]
-  # Manual runs (Actions -> CI -> Run workflow, or gh workflow run ci.yml),
-  # since pushes to main don't trigger CI.
+    branches: [main]
   workflow_dispatch:
 
 permissions:

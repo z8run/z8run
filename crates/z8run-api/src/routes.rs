@@ -188,7 +188,8 @@ async fn list_flows(
         .map_err(ApiError::from)?;
 
     let mut flow_summaries: Vec<serde_json::Value> = Vec::with_capacity(flows.len());
-    for f in &flows {
+    for item in &flows {
+        let f = &item.flow;
         // Count canvas nodes/edges from metadata (where the frontend stores them)
         let canvas_node_count = f
             .metadata
@@ -228,6 +229,8 @@ async fn list_flows(
             "edges": canvas_edge_count,
             "created_at": f.created_at.to_rfc3339(),
             "updated_at": f.updated_at.to_rfc3339(),
+            "revision": item.revision,
+            "updated_by": item.updated_by.map(|user_id| user_id.to_string()),
         }));
     }
 
@@ -340,8 +343,13 @@ async fn update_flow(
     axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(id): Path<Uuid>,
     Json(payload): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
     ctx.require_editor()?;
+    let expected_revision = payload
+        .get("expected_revision")
+        .and_then(|value| value.as_i64())
+        .filter(|revision| *revision >= 1)
+        .ok_or_else(|| ApiError::bad_request("expected_revision is required"))?;
     // Reject structurally malformed canvas data with actionable errors (FUNC-009)
     validate_canvas(&payload)?;
 
@@ -382,22 +390,40 @@ async fn update_flow(
             .insert("viewport".to_string(), viewport.clone());
     }
 
-    // Update timestamp
     flow.updated_at = chrono::Utc::now();
-
-    // Persist
-    state
+    let revision = match state
         .storage
-        .save_flow_in_workspace(ctx.workspace_id, &flow, Some(ctx.user_id))
+        .update_flow_in_workspace(ctx.workspace_id, &flow, expected_revision, ctx.user_id)
         .await
-        .map_err(ApiError::from)?;
+    {
+        Ok(revision) => revision,
+        Err(z8run_storage::StorageError::Conflict(_)) => {
+            let (current_revision, updated_by) = state
+                .storage
+                .get_flow_revision_in_workspace(ctx.workspace_id, id)
+                .await
+                .map_err(ApiError::from)?;
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "Flow was changed by someone else",
+                    "current_revision": current_revision,
+                    "updated_by": updated_by.map(|user_id| user_id.to_string()),
+                })),
+            )
+                .into_response());
+        }
+        Err(error) => return Err(ApiError::from(error)),
+    };
 
     Ok(Json(serde_json::json!({
         "id": flow.id.to_string(),
         "name": flow.name,
         "status": flow.status.to_string(),
         "updated_at": flow.updated_at.to_rfc3339(),
-    })))
+        "revision": revision,
+    }))
+    .into_response())
 }
 
 /// GET /api/v1/flows/:id
@@ -406,9 +432,13 @@ async fn get_flow(
     axum::Extension(ctx): axum::Extension<WorkspaceContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let flow = state
+    let z8run_storage::repository::FlowWithRevision {
+        flow,
+        revision,
+        updated_by,
+    } = state
         .storage
-        .get_flow_in_workspace(ctx.workspace_id, id)
+        .get_flow_with_revision_in_workspace(ctx.workspace_id, id)
         .await
         .map_err(ApiError::from)?;
 
@@ -456,6 +486,8 @@ async fn get_flow(
         "config": flow.config,
         "created_at": flow.created_at.to_rfc3339(),
         "updated_at": flow.updated_at.to_rfc3339(),
+        "revision": revision,
+        "updated_by": updated_by.map(|user_id| user_id.to_string()),
     })))
 }
 

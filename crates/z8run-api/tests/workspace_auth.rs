@@ -222,7 +222,7 @@ async fn create_flow(app: &Router, token: &str, nodes: Vec<Value>, edges: Vec<Va
         "PUT",
         &format!("/api/v1/flows/{id}"),
         token,
-        Some(json!({"canvas_nodes": nodes, "canvas_edges": edges})),
+        Some(json!({"expected_revision": 1, "canvas_nodes": nodes, "canvas_edges": edges})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "save canvas: {body}");
@@ -532,6 +532,84 @@ async fn workspace_authorization() {
         StatusCode::BAD_REQUEST
     );
 
+    // Optimistic saves expose the current revision to both editors.
+    let (status, created) = send(
+        &app,
+        "POST",
+        "/api/v1/flows",
+        &alice_t,
+        Some(json!({"name": "revision check"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create revision flow: {created}");
+    let revision_flow = created["id"].as_str().unwrap();
+    let (_, alice_flow) = send(
+        &app,
+        "GET",
+        &format!("/api/v1/flows/{revision_flow}"),
+        &alice_t,
+        None,
+    )
+    .await;
+    let (_, carol_flow) = send(
+        &app,
+        "GET",
+        &format!("/api/v1/flows/{revision_flow}"),
+        &carol_t,
+        None,
+    )
+    .await;
+    assert_eq!(alice_flow["revision"], 1);
+    assert_eq!(carol_flow["revision"], 1);
+    assert_eq!(alice_flow["updated_by"].as_str(), Some(alice_id.as_str()));
+
+    let (status, saved) = send(
+        &app,
+        "PUT",
+        &format!("/api/v1/flows/{revision_flow}"),
+        &alice_t,
+        Some(json!({"expected_revision": 1, "name": "saved by alice"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "save flow: {saved}");
+    assert_eq!(saved["revision"], 2);
+
+    let (status, conflict) = send(
+        &app,
+        "PUT",
+        &format!("/api/v1/flows/{revision_flow}"),
+        &carol_t,
+        Some(json!({"expected_revision": 1, "name": "stale save"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"], "Flow was changed by someone else");
+    assert_eq!(conflict["current_revision"], 2);
+    assert_eq!(conflict["updated_by"].as_str(), Some(alice_id.as_str()));
+    assert_eq!(
+        send(
+            &app,
+            "PUT",
+            &format!("/api/v1/flows/{revision_flow}"),
+            &carol_t,
+            Some(json!({"name": "missing revision"})),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send(
+            &app,
+            "PUT",
+            &format!("/api/v1/flows/{revision_flow}"),
+            &carol_t,
+            Some(json!({"expected_revision": 0, "name": "zero revision"})),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     // ── Flows: team flow (M manual, T hook) and alice's personal flow P.
     let manual = create_flow(&app, &alice_t, vec![debug_node()], vec![]).await;
     let team_hook = create_flow(
@@ -548,7 +626,18 @@ async fn workspace_authorization() {
 
     // Lists are per active workspace.
     let (_, l) = send(&app, "GET", "/api/v1/flows", &alice_t, None).await;
-    assert_eq!(l["total"], 2);
+    assert_eq!(l["total"], 3);
+    let revision_summary = l["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|flow| flow["id"] == revision_flow)
+        .unwrap();
+    assert_eq!(revision_summary["revision"], 2);
+    assert_eq!(
+        revision_summary["updated_by"].as_str(),
+        Some(alice_id.as_str())
+    );
     let (_, l) = send(&app, "GET", "/api/v1/flows", &alice_p, None).await;
     assert_eq!(l["total"], 1);
     assert_eq!(l["flows"][0]["id"], personal.as_str());
@@ -566,7 +655,7 @@ async fn workspace_authorization() {
             "viewer GET {uri}"
         );
     }
-    let canvas = Some(json!({"canvas_nodes": [], "canvas_edges": []}));
+    let canvas = Some(json!({"expected_revision": 1, "canvas_nodes": [], "canvas_edges": []}));
     let viewer_denied = [
         (
             "POST",
@@ -975,6 +1064,15 @@ async fn workspace_authorization() {
         StatusCode::OK,
         "safe methods need no Origin"
     );
+    let (_, before_cookie_save) = send(
+        &app,
+        "GET",
+        &format!("/api/v1/flows/{manual}"),
+        &alice_t,
+        None,
+    )
+    .await;
+    let cookie_revision = before_cookie_save["revision"].as_i64().unwrap();
     // Cookie-authenticated flow and vault mutations also require Origin.
     assert_eq!(
         send_cookie(
@@ -983,7 +1081,7 @@ async fn workspace_authorization() {
             &format!("/api/v1/flows/{manual}"),
             &alice_t,
             None,
-            Some(json!({"canvas_nodes": [], "canvas_edges": []}))
+            Some(json!({"expected_revision": cookie_revision, "canvas_nodes": [], "canvas_edges": []}))
         )
         .await
         .status,
@@ -1009,7 +1107,7 @@ async fn workspace_authorization() {
             &format!("/api/v1/flows/{manual}"),
             &alice_t,
             Some("http://allowed.test"),
-            Some(json!({"canvas_nodes": [], "canvas_edges": []}))
+            Some(json!({"expected_revision": cookie_revision, "canvas_nodes": [], "canvas_edges": []}))
         )
         .await
         .status,

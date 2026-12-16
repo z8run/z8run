@@ -1,4 +1,5 @@
 import { type SaveFlowRequest, flowsApi } from "@/api/flows";
+import { type FlowConflict, FlowConflictSchema } from "@/lib/schemas";
 import type { NodeStatus, Z8NodeData } from "@/types/flow";
 import {
   type Connection,
@@ -11,15 +12,18 @@ import {
   applyEdgeChanges,
   applyNodeChanges,
 } from "@xyflow/react";
+import { HTTPError } from "ky";
 import { create } from "zustand";
 
 interface FlowState {
   // Current flow metadata
   flowId: string | null;
   flowName: string;
+  revision: number | null;
   saving: boolean;
   dirty: boolean;
   saveError: string | null;
+  saveConflict: FlowConflict | null;
   loadError: string | null;
   /** True while the flow's public hooks are live on the server. */
   deployed: boolean;
@@ -34,6 +38,7 @@ interface FlowState {
     name: string,
     nodes: Node<Z8NodeData>[],
     edges: Edge[],
+    revision: number,
   ) => void;
   onNodesChange: (changes: NodeChange<Node<Z8NodeData>>[]) => void;
   onEdgesChange: (changes: EdgeChange[]) => void;
@@ -44,6 +49,9 @@ interface FlowState {
   resetAllNodeStatus: () => void;
   setFlowName: (name: string) => void;
   setLoadError: (message: string | null) => void;
+  setRevision: (revision: number) => void;
+  setSaveConflict: (conflict: FlowConflict | null) => void;
+  setSaveError: (message: string | null) => void;
   setDeployed: (deployed: boolean) => void;
   removeSelected: () => void;
   clear: () => void;
@@ -54,23 +62,28 @@ let nodeIdCounter = 0;
 
 export const useFlowStore = create<FlowState>((set, get) => ({
   flowId: null,
+  revision: null,
   flowName: "Untitled Flow",
   saving: false,
   dirty: false,
   saveError: null,
+  saveConflict: null,
   loadError: null,
   deployed: false,
   nodes: [],
   edges: [],
 
-  setFlow: (id, name, nodes, edges) =>
+  setFlow: (id, name, nodes, edges, revision) =>
     set({
       flowId: id,
       flowName: name,
+      revision,
       nodes,
       edges,
       dirty: false,
+      saving: false,
       saveError: null,
+      saveConflict: null,
       loadError: null,
     }),
 
@@ -111,6 +124,9 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   setFlowName: (name) => set({ flowName: name, dirty: true }),
 
   setLoadError: (message) => set({ loadError: message }),
+  setRevision: (revision) => set({ revision }),
+  setSaveConflict: (saveConflict) => set({ saveConflict }),
+  setSaveError: (saveError) => set({ saveError }),
 
   setDeployed: (deployed) => set({ deployed }),
 
@@ -148,37 +164,68 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     set({
       flowId: null,
       flowName: "Untitled Flow",
+      revision: null,
       nodes: [],
       edges: [],
       dirty: false,
+      saving: false,
       deployed: false,
       saveError: null,
+      saveConflict: null,
       loadError: null,
     }),
 
   saveFlow: async (viewport) => {
-    const { flowId, flowName, nodes, edges } = get();
-    if (!flowId) return;
+    const { flowId, flowName, revision, nodes, edges, saving, saveConflict } =
+      get();
+    if (!flowId || revision === null || saving || saveConflict) return;
 
     set({ saving: true, saveError: null });
     try {
       const payload: SaveFlowRequest = {
+        expected_revision: revision,
         name: flowName,
         canvas_nodes: nodes,
         canvas_edges: edges,
         viewport,
       };
-      await flowsApi.update(flowId, payload);
-      set({ dirty: false });
+      const response = await flowsApi.update(flowId, payload);
+      set((current) => {
+        if (current.flowId !== flowId) return current;
+        return {
+          revision: response.revision,
+          dirty:
+            current.nodes === nodes &&
+            current.edges === edges &&
+            current.flowName === flowName
+              ? false
+              : current.dirty,
+          saveError: null,
+          saveConflict: null,
+        };
+      });
     } catch (err) {
-      // Keep the flow marked dirty so the user knows it is not saved,
-      // and surface the failure via saveError for the UI to display.
+      if (get().flowId !== flowId) return;
+      if (err instanceof HTTPError && err.response.status === 409) {
+        let body: unknown;
+        try {
+          body = await err.response.json();
+        } catch {
+          body = null;
+        }
+        const conflict = FlowConflictSchema.safeParse(body);
+        if (conflict.success) {
+          set({ dirty: true, saveError: null, saveConflict: conflict.data });
+          return;
+        }
+      }
+
       console.error("Save failed:", err);
       const message =
         err instanceof Error ? err.message : "Failed to save flow";
       set({ dirty: true, saveError: message });
     } finally {
-      set({ saving: false });
+      if (get().flowId === flowId) set({ saving: false });
     }
   },
 }));

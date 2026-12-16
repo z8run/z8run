@@ -5,6 +5,7 @@ import {
   assertFlowList,
   assertStartResponse,
   parseEngineEvent,
+  parseFlowPresenceEvent,
 } from "./validation";
 
 const flow = {
@@ -17,6 +18,8 @@ const flow = {
   edges: 2,
   created_at: "2026-09-19T00:00:00Z",
   updated_at: "2026-09-19T00:00:00Z",
+  revision: 1,
+  updated_by: null,
 };
 
 describe("flow list", () => {
@@ -107,6 +110,32 @@ describe("engine events", () => {
     ["non-boolean done", JSON.stringify({ type: "stream_chunk", done: "yes" })],
   ])("drops %s", (_, raw) => {
     expect(parseEngineEvent(raw)).toBeNull();
+  });
+});
+
+describe("flow presence events", () => {
+  const raw = JSON.stringify({
+    type: "flow_presence",
+    flow_id: "018f8d7e-8b4a-7c11-9ab2-123456789abc",
+    users: [
+      {
+        user_id: "018f8d7e-8b4a-7c11-9ab2-123456789abd",
+        username: "alice",
+      },
+    ],
+  });
+
+  it("parses presence without treating it as an engine log event", () => {
+    expect(parseFlowPresenceEvent(raw)?.users[0]?.username).toBe("alice");
+    expect(parseEngineEvent(raw)).toBeNull();
+  });
+
+  it("drops malformed presence messages", () => {
+    expect(
+      parseFlowPresenceEvent(
+        JSON.stringify({ type: "flow_presence", flow_id: "bad", users: [] }),
+      ),
+    ).toBeNull();
   });
 });
 

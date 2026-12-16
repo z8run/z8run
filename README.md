@@ -273,16 +273,19 @@ outbound (egress) policy for flows, database node limits and webhook limits.
 |---|---|---|
 | `GET` | `/api/v1/health` | Health check |
 | `GET` | `/api/v1/info` | Server information |
-| `GET` | `/api/v1/flows` | List all flows |
+| `GET` | `/api/v1/flows` | List flows with revision and last-editor metadata |
 | `POST` | `/api/v1/flows` | Create a new flow |
-| `GET` | `/api/v1/flows/{id}` | Get flow by ID |
+| `GET` | `/api/v1/flows/{id}` | Get flow by ID, including its revision |
+| `PUT` | `/api/v1/flows/{id}` | Update flow; requires `expected_revision`; stale saves return `409` |
 | `DELETE` | `/api/v1/flows/{id}` | Delete a flow |
 | `POST` | `/api/v1/flows/{id}/start` | Start flow execution |
 | `POST` | `/api/v1/flows/{id}/stop` | Stop flow execution |
 
+Flow updates must send the `expected_revision` returned by the latest list/detail response. A stale save returns `409` with `current_revision` and `updated_by`.
+
 ### WebSocket
 
-Connect to `ws://localhost:7700/ws/engine` to receive execution events as JSON messages (`flow_started`, `node_completed`, `flow_stopped`, ...). The connection is authenticated with the session cookie, and each user only receives events for their own flows.
+Connect to `ws://localhost:7700/ws/engine` to receive execution events as JSON messages (`flow_started`, `node_completed`, `flow_stopped`, ...). The connection is authenticated with the session cookie, and events are limited to the active workspace. In an editor, send `{"type":"presence.join","flow_id":"<uuid>"}` and `{"type":"presence.leave","flow_id":"<uuid>"}`; `flow_presence` updates include everyone currently connected to that flow, while the editor badges omit the current user. Each connection may join at most 16 flows. Presence is advisory and local to one server process.
 
 ## Built-in Nodes
 

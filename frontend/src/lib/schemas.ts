@@ -134,6 +134,8 @@ export const FlowSummarySchema = z.looseObject({
   edges: z.number(),
   created_at: z.string(),
   updated_at: z.string(),
+  revision: z.number().int().min(1),
+  updated_by: z.uuid().nullable(),
 });
 export type FlowSummary = z.infer<typeof FlowSummarySchema>;
 
@@ -161,8 +163,17 @@ export const FlowDetailSchema = z.looseObject({
   config: z.unknown(),
   created_at: z.string(),
   updated_at: z.string(),
+  revision: z.number().int().min(1),
+  updated_by: z.uuid().nullable(),
 });
 export type FlowDetail = z.infer<typeof FlowDetailSchema>;
+
+export const FlowConflictSchema = z.looseObject({
+  error: z.string(),
+  current_revision: z.number().int().min(1),
+  updated_by: z.uuid().nullable(),
+});
+export type FlowConflict = z.infer<typeof FlowConflictSchema>;
 
 /** Create/import response: the app navigates to its id. */
 export const CreateFlowResponseSchema = z.looseObject({
@@ -213,6 +224,19 @@ export const EngineEventSchema = z.looseObject({
   done: z.boolean().optional(),
 });
 export type EngineEvent = z.infer<typeof EngineEventSchema>;
+
+export const FlowPresenceUserSchema = z.looseObject({
+  user_id: z.uuid(),
+  username: z.string(),
+});
+export type FlowPresenceUser = z.infer<typeof FlowPresenceUserSchema>;
+
+export const FlowPresenceEventSchema = z.looseObject({
+  type: z.literal("flow_presence"),
+  flow_id: z.uuid(),
+  users: z.array(FlowPresenceUserSchema),
+});
+export type FlowPresenceEvent = z.infer<typeof FlowPresenceEventSchema>;
 
 // ── Plugins ──────────────────────────────────────────────
 

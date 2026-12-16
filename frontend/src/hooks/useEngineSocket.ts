@@ -1,7 +1,8 @@
 import type { EngineEvent } from "@/lib/schemas";
-import { parseEngineEvent } from "@/lib/validation";
+import { parseEngineEvent, parseFlowPresenceEvent } from "@/lib/validation";
 import { useFlowStore } from "@/stores/flowStore";
-import { useEffect } from "react";
+import { usePresenceStore } from "@/stores/presenceStore";
+import { useCallback, useEffect } from "react";
 import { create } from "zustand";
 
 /** Engine event received from the WebSocket (validated by its schema). */
@@ -231,6 +232,11 @@ function doConnect() {
 
   socket.onmessage = (e) => {
     if (ws !== socket) return;
+    const presence = parseFlowPresenceEvent(e.data);
+    if (presence) {
+      usePresenceStore.getState().setUsers(presence.flow_id, presence.users);
+      return;
+    }
     const event = parseEngineEvent(e.data);
     if (event) {
       useEngineStore.getState().addLog(event);
@@ -243,6 +249,7 @@ function doConnect() {
     if (ws !== socket) return;
     ws = null;
     useEngineStore.getState().setConnected(false);
+    usePresenceStore.getState().clearAll();
 
     // Reconnect if there are still consumers
     if (refCount > 0) {
@@ -282,6 +289,7 @@ function removeRef() {
   refCount--;
   if (refCount <= 0) {
     refCount = 0;
+    usePresenceStore.getState().clearAll();
     // Cancel any pending connect
     cancelScheduledConnect();
     if (reconnectTimer) {
@@ -301,6 +309,7 @@ function removeRef() {
  *  server re-authenticates with the session cookie of the new workspace. */
 export function reconnectEngineSocket() {
   useEngineStore.getState().clearLogs();
+  usePresenceStore.getState().clearAll();
   useEngineStore.setState({
     running: false,
     nodeMap: {},
@@ -333,5 +342,10 @@ export function useEngineSocket() {
   useEffect(() => {
     addRef();
     return () => removeRef();
+  }, []);
+
+  return useCallback((type: "join" | "leave", flowId: string) => {
+    if (ws?.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: `presence.${type}`, flow_id: flowId }));
   }, []);
 }

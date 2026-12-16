@@ -10,6 +10,7 @@ pub mod execution_recorder;
 pub mod hook_limits;
 pub mod integrations;
 pub mod oidc;
+pub(crate) mod presence;
 pub mod rate_limit;
 pub mod routes;
 pub mod state;

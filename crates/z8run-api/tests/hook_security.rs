@@ -217,12 +217,26 @@ async fn create_flow(app: &Router, token: &str, nodes: Vec<Value>, edges: Vec<Va
 }
 
 async fn save_canvas(app: &Router, token: &str, id: &str, nodes: Vec<Value>, edges: Vec<Value>) {
+    let (get_status, current) = send(
+        app,
+        "GET",
+        &format!("/api/v1/flows/{id}"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        get_status,
+        StatusCode::OK,
+        "load flow before save: {current}"
+    );
+    let expected_revision = current["revision"].as_i64().unwrap();
     let (status, body) = send(
         app,
         "PUT",
         &format!("/api/v1/flows/{id}"),
         Some(token),
-        Some(json!({"canvas_nodes": nodes, "canvas_edges": edges})),
+        Some(json!({"expected_revision": expected_revision, "canvas_nodes": nodes, "canvas_edges": edges})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "save canvas: {body}");

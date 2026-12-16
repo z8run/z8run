@@ -30,6 +30,8 @@ pub struct AppState {
     pub port: u16,
     /// Optional OIDC provider, fully validated and discovered before startup.
     pub oidc: Option<Arc<crate::oidc::OidcProvider>>,
+    /// Per-process, advisory editor presence. It is never an authorization source.
+    pub(crate) presence: crate::presence::PresenceHub,
     /// Hook response channels keyed by trace_id.
     pub webhook_responders: WebhookResponders,
     /// Body, concurrency and time limits for public hooks (A-06).
@@ -72,6 +74,7 @@ impl AppState {
             jwt_secret,
             port,
             oidc: None,
+            presence: crate::presence::PresenceHub::new(),
             webhook_responders: responders,
             hook_limits: crate::hook_limits::HookLimits::from_env(),
             connectors: std::sync::RwLock::new(Vec::new()),

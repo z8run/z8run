@@ -190,6 +190,78 @@ async fn deploy_redeploy_and_undeploy() {
 }
 
 #[tokio::test]
+async fn flow_revisions_compare_and_swap_and_track_the_last_editor() {
+    let pg = pg_or_skip!();
+    let owner_id = owner(&pg).await;
+    let editor_id = owner(&pg).await;
+    let workspace_id = personal_workspace_id(owner_id);
+    pg.add_workspace_member(workspace_id, editor_id, WorkspaceRole::Editor)
+        .await
+        .unwrap();
+    let flow = Flow::new("revision");
+    pg.save_flow_in_workspace(workspace_id, &flow, Some(owner_id))
+        .await
+        .unwrap();
+
+    let initial = pg
+        .get_flow_with_revision_in_workspace(workspace_id, flow.id)
+        .await
+        .unwrap();
+    assert_eq!(initial.revision, 1);
+    assert_eq!(initial.updated_by, Some(owner_id));
+    let mut owner_edit = initial.flow.clone();
+    owner_edit.name = "owner edit".to_string();
+    owner_edit.updated_at = chrono::Utc::now();
+    let mut editor_edit = initial.flow;
+    editor_edit.name = "editor edit".to_string();
+    editor_edit.updated_at = chrono::Utc::now();
+
+    let (owner_result, editor_result) = tokio::join!(
+        pg.update_flow_in_workspace(workspace_id, &owner_edit, 1, owner_id),
+        pg.update_flow_in_workspace(workspace_id, &editor_edit, 1, editor_id),
+    );
+    match (owner_result, editor_result) {
+        (Ok(2), Err(StorageError::Conflict(_))) | (Err(StorageError::Conflict(_)), Ok(2)) => {}
+        (owner, editor) => panic!("unexpected CAS results: {owner:?}, {editor:?}"),
+    }
+
+    let (revision, updated_by) = pg
+        .get_flow_revision_in_workspace(workspace_id, flow.id)
+        .await
+        .unwrap();
+    assert_eq!(revision, 2);
+    let last_editor = updated_by.unwrap();
+    assert!(last_editor == owner_id || last_editor == editor_id);
+    let listed = pg.list_flows_in_workspace(workspace_id).await.unwrap();
+    let listed_flow = listed
+        .iter()
+        .find(|entry| entry.flow.id == flow.id)
+        .unwrap();
+    assert_eq!(listed_flow.revision, 2);
+    assert_eq!(listed_flow.updated_by, Some(last_editor));
+
+    let mut saved = pg
+        .get_flow_in_workspace(workspace_id, flow.id)
+        .await
+        .unwrap();
+    saved.description = "upsert increments too".to_string();
+    pg.save_flow_in_workspace(workspace_id, &saved, Some(owner_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        pg.get_flow_revision_in_workspace(workspace_id, flow.id)
+            .await
+            .unwrap(),
+        (3, Some(last_editor))
+    );
+    assert!(matches!(
+        pg.update_flow_in_workspace(personal_workspace_id(editor_id), &saved, 3, editor_id)
+            .await,
+        Err(StorageError::FlowNotFound(_))
+    ));
+}
+
+#[tokio::test]
 async fn deleting_a_flow_retires_its_hooks() {
     let pg = pg_or_skip!();
     let owner = owner(&pg).await;

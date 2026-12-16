@@ -8,6 +8,7 @@ import type { CreateFlowRequest } from "@/types/flow";
 import { api } from "./client";
 
 export interface SaveFlowRequest {
+  expected_revision: number;
   name?: string;
   description?: string;
   canvas_nodes: unknown[];
@@ -27,9 +28,13 @@ export const flowsApi = {
     api.post("flows", { json: data }).json<unknown>().then(assertCreatedFlow),
 
   update: (id: string, data: SaveFlowRequest) =>
-    api
-      .put(`flows/${id}`, { json: data })
-      .json<{ id: string; updated_at: string }>(),
+    api.put(`flows/${id}`, { json: data }).json<{
+      id: string;
+      name: string;
+      status: string;
+      updated_at: string;
+      revision: number;
+    }>(),
 
   delete: (id: string) => api.delete(`flows/${id}`).json<{ deleted: string }>(),
 

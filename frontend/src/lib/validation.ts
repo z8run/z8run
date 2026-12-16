@@ -17,6 +17,8 @@ import {
   FlowDetailSchema,
   type FlowListResponse,
   FlowListResponseSchema,
+  type FlowPresenceEvent,
+  FlowPresenceEventSchema,
   type SessionResponse,
   SessionResponseSchema,
   type StartFlowResponse,
@@ -79,6 +81,27 @@ export function parseEngineEvent(raw: unknown): EngineEvent | null {
   } catch {
     return null;
   }
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "type" in value &&
+    value.type === "flow_presence"
+  ) {
+    return null;
+  }
   const result = EngineEventSchema.safeParse(value);
+  return result.success ? result.data : null;
+}
+
+/** Parses workspace-scoped editor presence from a WebSocket frame. */
+export function parseFlowPresenceEvent(raw: unknown): FlowPresenceEvent | null {
+  if (typeof raw !== "string") return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const result = FlowPresenceEventSchema.safeParse(value);
   return result.success ? result.data : null;
 }

@@ -7,7 +7,7 @@ use z8run_core::flow::Flow;
 
 use crate::repository::{
     personal_workspace_id, plan_group_memberships, ExecutionRecord, ExecutionRepository,
-    FlowRepository, GroupMembershipChange, HookRoute, IntegrationIngressContext,
+    FlowRepository, FlowWithRevision, GroupMembershipChange, HookRoute, IntegrationIngressContext,
     IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState,
     IntegrationRunStatus, InviteAcceptOutcome, InvitePreview, MembershipSource, NewInvite,
     UserRecord, UserRepository, Workspace, WorkspaceGroupMapping, WorkspaceHookMatch,
@@ -131,19 +131,21 @@ impl FlowRepository for SqliteStorage {
         let data =
             serde_json::to_string(flow).map_err(|e| StorageError::Serialization(e.to_string()))?;
 
+        let created_by = created_by.map(|user_id| user_id.to_string());
         // The conflict branch only fires for the same workspace, so an id that
         // exists elsewhere is neither overwritten nor reassigned.
         let result = sqlx::query(
             r#"
-            INSERT INTO flows (id, name, description, version, data, status, user_id, workspace_id, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            INSERT INTO flows (id, name, description, version, data, status, user_id, workspace_id, created_at, updated_at, updated_by)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 description = excluded.description,
                 version = excluded.version,
                 data = excluded.data,
                 status = excluded.status,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                revision = flows.revision + 1
             WHERE flows.workspace_id = excluded.workspace_id
             "#,
         )
@@ -153,10 +155,11 @@ impl FlowRepository for SqliteStorage {
         .bind(&flow.version)
         .bind(&data)
         .bind(flow.status.to_string())
-        .bind(created_by.map(|u| u.to_string()))
+        .bind(created_by.as_deref())
         .bind(workspace_id.to_string())
         .bind(flow.created_at.to_rfc3339())
         .bind(chrono::Utc::now().to_rfc3339())
+        .bind(created_by.as_deref())
         .execute(&self.pool)
         .await?;
 
@@ -164,6 +167,95 @@ impl FlowRepository for SqliteStorage {
             return Err(StorageError::FlowNotFound(flow.id));
         }
         Ok(())
+    }
+
+    async fn update_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow: &Flow,
+        expected_revision: i64,
+        updated_by: Uuid,
+    ) -> Result<i64, StorageError> {
+        let data =
+            serde_json::to_string(flow).map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let updated: Option<(i64,)> = sqlx::query_as(
+            r#"
+            UPDATE flows
+            SET name = ?1, description = ?2, version = ?3, data = ?4, status = ?5,
+                updated_at = ?6, updated_by = ?7, revision = revision + 1
+            WHERE id = ?8 AND workspace_id = ?9 AND revision = ?10
+            RETURNING revision
+            "#,
+        )
+        .bind(&flow.name)
+        .bind(&flow.description)
+        .bind(&flow.version)
+        .bind(data)
+        .bind(flow.status.to_string())
+        .bind(flow.updated_at.to_rfc3339())
+        .bind(updated_by.to_string())
+        .bind(flow.id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(expected_revision)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some((revision,)) = updated {
+            return Ok(revision);
+        }
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM flows WHERE id = ?1 AND workspace_id = ?2")
+                .bind(flow.id.to_string())
+                .bind(workspace_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        if exists.is_some() {
+            Err(StorageError::Conflict("flow revision changed".to_string()))
+        } else {
+            Err(StorageError::FlowNotFound(flow.id))
+        }
+    }
+
+    async fn get_flow_with_revision_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<FlowWithRevision, StorageError> {
+        let (data, revision, updated_by): (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT data, revision, updated_by FROM flows WHERE id = ?1 AND workspace_id = ?2",
+        )
+        .bind(id.to_string())
+        .bind(workspace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StorageError::FlowNotFound(id))?;
+
+        Ok(FlowWithRevision {
+            flow: serde_json::from_str(&data)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?,
+            revision,
+            updated_by: updated_by.map(|value| parse_uuid(&value)).transpose()?,
+        })
+    }
+
+    async fn get_flow_revision_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<(i64, Option<Uuid>), StorageError> {
+        let (revision, updated_by): (i64, Option<String>) = sqlx::query_as(
+            "SELECT revision, updated_by FROM flows WHERE id = ?1 AND workspace_id = ?2",
+        )
+        .bind(id.to_string())
+        .bind(workspace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StorageError::FlowNotFound(id))?;
+
+        Ok((
+            revision,
+            updated_by.map(|value| parse_uuid(&value)).transpose()?,
+        ))
     }
 
     async fn get_flow_in_workspace(
@@ -182,9 +274,12 @@ impl FlowRepository for SqliteStorage {
         serde_json::from_str(&row.0).map_err(|e| StorageError::Serialization(e.to_string()))
     }
 
-    async fn list_flows_in_workspace(&self, workspace_id: Uuid) -> Result<Vec<Flow>, StorageError> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT data FROM flows WHERE workspace_id = ?1 ORDER BY updated_at DESC",
+    async fn list_flows_in_workspace(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<FlowWithRevision>, StorageError> {
+        let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT data, revision, updated_by FROM flows WHERE workspace_id = ?1 ORDER BY updated_at DESC",
         )
         .bind(workspace_id.to_string())
         .fetch_all(&self.pool)
@@ -932,10 +1027,17 @@ fn parse_uuid(s: &str) -> Result<Uuid, StorageError> {
     Uuid::parse_str(s).map_err(|e| StorageError::Serialization(e.to_string()))
 }
 
-fn parse_flows(rows: Vec<(String,)>) -> Result<Vec<Flow>, StorageError> {
+fn parse_flows(
+    rows: Vec<(String, i64, Option<String>)>,
+) -> Result<Vec<FlowWithRevision>, StorageError> {
     rows.into_iter()
-        .map(|(data,)| {
-            serde_json::from_str(&data).map_err(|e| StorageError::Serialization(e.to_string()))
+        .map(|(data, revision, updated_by)| {
+            Ok(FlowWithRevision {
+                flow: serde_json::from_str(&data)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                revision,
+                updated_by: updated_by.map(|value| parse_uuid(&value)).transpose()?,
+            })
         })
         .collect()
 }
@@ -2026,6 +2128,75 @@ mod tests {
             .await
             .unwrap();
         (owner, flow.id)
+    }
+    #[tokio::test]
+    async fn flow_revisions_compare_and_swap_and_track_the_last_editor() {
+        let storage = memory_storage().await;
+        let owner = user(&storage, "revision-owner").await;
+        let editor = user(&storage, "revision-editor").await;
+        let workspace_id = personal_workspace_id(owner);
+        storage
+            .add_workspace_member(workspace_id, editor, WorkspaceRole::Editor)
+            .await
+            .unwrap();
+        let flow = Flow::new("revision");
+        storage
+            .save_flow_in_workspace(workspace_id, &flow, Some(owner))
+            .await
+            .unwrap();
+
+        let initial = storage
+            .get_flow_with_revision_in_workspace(workspace_id, flow.id)
+            .await
+            .unwrap();
+        assert_eq!(initial.revision, 1);
+        assert_eq!(initial.updated_by, Some(owner));
+        let mut owner_edit = initial.flow.clone();
+        owner_edit.name = "owner edit".to_string();
+        owner_edit.updated_at = chrono::Utc::now();
+        let mut editor_edit = initial.flow;
+        editor_edit.name = "editor edit".to_string();
+        editor_edit.updated_at = chrono::Utc::now();
+
+        let (owner_result, editor_result) = tokio::join!(
+            storage.update_flow_in_workspace(workspace_id, &owner_edit, 1, owner),
+            storage.update_flow_in_workspace(workspace_id, &editor_edit, 1, editor),
+        );
+        match (owner_result, editor_result) {
+            (Ok(2), Err(StorageError::Conflict(_))) | (Err(StorageError::Conflict(_)), Ok(2)) => {}
+            (owner, editor) => panic!("unexpected CAS results: {owner:?}, {editor:?}"),
+        }
+
+        let (revision, updated_by) = storage
+            .get_flow_revision_in_workspace(workspace_id, flow.id)
+            .await
+            .unwrap();
+        assert_eq!(revision, 2);
+        let last_editor = updated_by.unwrap();
+        assert!(last_editor == owner || last_editor == editor);
+
+        let mut saved = storage
+            .get_flow_in_workspace(workspace_id, flow.id)
+            .await
+            .unwrap();
+        saved.description = "upsert increments too".to_string();
+        storage
+            .save_flow_in_workspace(workspace_id, &saved, Some(owner))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_flow_revision_in_workspace(workspace_id, flow.id)
+                .await
+                .unwrap(),
+            (3, Some(last_editor))
+        );
+        assert!(matches!(
+            storage
+                .update_flow_in_workspace(personal_workspace_id(editor), &saved, 3, editor)
+                .await,
+            Err(StorageError::FlowNotFound(_))
+        ));
     }
 
     fn route(method: &str, path: &str, node_id: &str) -> HookRoute {

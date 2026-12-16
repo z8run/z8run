@@ -327,6 +327,17 @@ pub trait WorkspaceRepository: Send + Sync {
     ) -> Result<InviteAcceptOutcome, StorageError>;
 }
 
+/// A stored flow paired with its optimistic-concurrency metadata.
+#[derive(Debug, Clone)]
+pub struct FlowWithRevision {
+    /// The stored semantic flow and canvas data.
+    pub flow: Flow,
+    /// Monotonic save revision, independent of the semantic flow version.
+    pub revision: i64,
+    /// Last authenticated user to save this flow, when known.
+    pub updated_by: Option<Uuid>,
+}
+
 /// Repository trait for flows.
 /// Implemented for both SQLite and PostgreSQL.
 #[async_trait::async_trait]
@@ -344,6 +355,15 @@ pub trait FlowRepository: Send + Sync {
         created_by: Option<Uuid>,
     ) -> Result<(), StorageError>;
 
+    /// Updates a flow only if its stored revision matches `expected_revision`.
+    async fn update_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow: &Flow,
+        expected_revision: i64,
+        updated_by: Uuid,
+    ) -> Result<i64, StorageError>;
+
     /// Gets a flow only if it belongs to the workspace.
     async fn get_flow_in_workspace(
         &self,
@@ -351,8 +371,25 @@ pub trait FlowRepository: Send + Sync {
         id: Uuid,
     ) -> Result<Flow, StorageError>;
 
+    /// Gets a flow and its concurrency metadata from one database snapshot.
+    async fn get_flow_with_revision_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<FlowWithRevision, StorageError>;
+
+    /// Gets the current revision and last editor for a flow in this workspace.
+    async fn get_flow_revision_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<(i64, Option<Uuid>), StorageError>;
+
     /// Lists the flows of a workspace.
-    async fn list_flows_in_workspace(&self, workspace_id: Uuid) -> Result<Vec<Flow>, StorageError>;
+    async fn list_flows_in_workspace(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<FlowWithRevision>, StorageError>;
 
     /// Deletes a flow and its deployment history when no retained binding references it.
     async fn delete_flow_in_workspace(

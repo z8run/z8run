@@ -7,7 +7,7 @@ use z8run_core::flow::Flow;
 
 use crate::repository::{
     personal_workspace_id, plan_group_memberships, ExecutionRecord, ExecutionRepository,
-    FlowRepository, GroupMembershipChange, HookRoute, IntegrationIngressContext,
+    FlowRepository, FlowWithRevision, GroupMembershipChange, HookRoute, IntegrationIngressContext,
     IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState,
     IntegrationRunStatus, InviteAcceptOutcome, InvitePreview, MembershipSource, NewInvite,
     UserRecord, UserRepository, Workspace, WorkspaceGroupMapping, WorkspaceHookMatch,
@@ -121,20 +121,22 @@ impl FlowRepository for PgStorage {
     ) -> Result<(), StorageError> {
         let data =
             serde_json::to_value(flow).map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let created_by = created_by.map(|user_id| user_id.to_string());
 
         // The conflict branch only fires for the same workspace, so an id that
         // exists elsewhere is neither overwritten nor reassigned.
         let result = sqlx::query(
             r#"
-            INSERT INTO flows (id, name, description, version, data, status, user_id, workspace_id, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+            INSERT INTO flows (id, name, description, version, data, status, user_id, workspace_id, created_at, updated_at, updated_by)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), $10)
             ON CONFLICT(id) DO UPDATE SET
                 name = EXCLUDED.name,
                 description = EXCLUDED.description,
                 version = EXCLUDED.version,
                 data = EXCLUDED.data,
                 status = EXCLUDED.status,
-                updated_at = NOW()
+                updated_at = NOW(),
+                revision = flows.revision + 1
             WHERE flows.workspace_id = EXCLUDED.workspace_id
             "#,
         )
@@ -144,9 +146,10 @@ impl FlowRepository for PgStorage {
         .bind(&flow.version)
         .bind(&data)
         .bind(flow.status.to_string())
-        .bind(created_by.map(|u| u.to_string()))
+        .bind(created_by.as_deref())
         .bind(workspace_id.to_string())
         .bind(flow.created_at)
+        .bind(created_by.as_deref())
         .execute(&self.pool)
         .await?;
 
@@ -154,6 +157,96 @@ impl FlowRepository for PgStorage {
             return Err(StorageError::FlowNotFound(flow.id));
         }
         Ok(())
+    }
+
+    async fn update_flow_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow: &Flow,
+        expected_revision: i64,
+        updated_by: Uuid,
+    ) -> Result<i64, StorageError> {
+        let data =
+            serde_json::to_value(flow).map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let updated: Option<(i64,)> = sqlx::query_as(
+            r#"
+            UPDATE flows
+            SET name = $1, description = $2, version = $3, data = $4, status = $5,
+                updated_at = $6, updated_by = $7, revision = revision + 1
+            WHERE id = $8 AND workspace_id = $9 AND revision = $10
+            RETURNING revision
+            "#,
+        )
+        .bind(&flow.name)
+        .bind(&flow.description)
+        .bind(&flow.version)
+        .bind(data)
+        .bind(flow.status.to_string())
+        .bind(flow.updated_at)
+        .bind(updated_by.to_string())
+        .bind(flow.id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(expected_revision)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some((revision,)) = updated {
+            return Ok(revision);
+        }
+        let exists: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM flows WHERE id = $1 AND workspace_id = $2")
+                .bind(flow.id.to_string())
+                .bind(workspace_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        if exists.is_some() {
+            Err(StorageError::Conflict("flow revision changed".to_string()))
+        } else {
+            Err(StorageError::FlowNotFound(flow.id))
+        }
+    }
+
+    async fn get_flow_with_revision_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<FlowWithRevision, StorageError> {
+        let (data, revision, updated_by): (serde_json::Value, i64, Option<String>) =
+            sqlx::query_as(
+                "SELECT data, revision, updated_by FROM flows WHERE id = $1 AND workspace_id = $2",
+            )
+            .bind(id.to_string())
+            .bind(workspace_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StorageError::FlowNotFound(id))?;
+
+        Ok(FlowWithRevision {
+            flow: serde_json::from_value(data)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?,
+            revision,
+            updated_by: updated_by.map(|value| parse_uuid(&value)).transpose()?,
+        })
+    }
+
+    async fn get_flow_revision_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+    ) -> Result<(i64, Option<Uuid>), StorageError> {
+        let (revision, updated_by): (i64, Option<String>) = sqlx::query_as(
+            "SELECT revision, updated_by FROM flows WHERE id = $1 AND workspace_id = $2",
+        )
+        .bind(id.to_string())
+        .bind(workspace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StorageError::FlowNotFound(id))?;
+
+        Ok((
+            revision,
+            updated_by.map(|value| parse_uuid(&value)).transpose()?,
+        ))
     }
 
     async fn get_flow_in_workspace(
@@ -172,9 +265,12 @@ impl FlowRepository for PgStorage {
         serde_json::from_value(row.0).map_err(|e| StorageError::Serialization(e.to_string()))
     }
 
-    async fn list_flows_in_workspace(&self, workspace_id: Uuid) -> Result<Vec<Flow>, StorageError> {
-        let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
-            "SELECT data FROM flows WHERE workspace_id = $1 ORDER BY updated_at DESC",
+    async fn list_flows_in_workspace(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<FlowWithRevision>, StorageError> {
+        let rows: Vec<(serde_json::Value, i64, Option<String>)> = sqlx::query_as(
+            "SELECT data, revision, updated_by FROM flows WHERE workspace_id = $1 ORDER BY updated_at DESC",
         )
         .bind(workspace_id.to_string())
         .fetch_all(&self.pool)
@@ -907,10 +1003,17 @@ fn parse_uuid(s: &str) -> Result<Uuid, StorageError> {
     Uuid::parse_str(s).map_err(|e| StorageError::Serialization(e.to_string()))
 }
 
-fn parse_flows(rows: Vec<(serde_json::Value,)>) -> Result<Vec<Flow>, StorageError> {
+fn parse_flows(
+    rows: Vec<(serde_json::Value, i64, Option<String>)>,
+) -> Result<Vec<FlowWithRevision>, StorageError> {
     rows.into_iter()
-        .map(|(data,)| {
-            serde_json::from_value(data).map_err(|e| StorageError::Serialization(e.to_string()))
+        .map(|(data, revision, updated_by)| {
+            Ok(FlowWithRevision {
+                flow: serde_json::from_value(data)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                revision,
+                updated_by: updated_by.map(|value| parse_uuid(&value)).transpose()?,
+            })
         })
         .collect()
 }

@@ -1568,6 +1568,93 @@ async fn sqlite_v12_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Stora
     Ok(())
 }
 
+/// PostgreSQL V13: optimistic flow revisions and editor attribution.
+pub const PG_MIGRATION_V13: &str = r#"
+ALTER TABLE flows ADD COLUMN revision BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE flows ADD COLUMN updated_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+CREATE INDEX idx_flows_updated_by ON flows(updated_by);
+"#;
+
+/// SQLite V13: optimistic flow revisions and editor attribution.
+pub const SQLITE_MIGRATION_V13: &str = r#"
+ALTER TABLE flows ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE flows ADD COLUMN updated_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+CREATE INDEX idx_flows_updated_by ON flows(updated_by);
+"#;
+
+/// Advisory lock key serializing concurrent PostgreSQL V13 runs.
+const PG_V13_LOCK: i64 = 0x7a38_7275_6e3d;
+
+/// Applies PostgreSQL V13 schema and its version row atomically.
+async fn apply_pg_v13(pool: &sqlx::PgPool) -> Result<(), StorageError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(PG_V13_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let applied: Option<(i32,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 13")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if applied.is_some() {
+        tx.rollback().await?;
+        return Ok(());
+    }
+    for stmt in &split_statements(PG_MIGRATION_V13) {
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StorageError::Migration(format!("V13 failed: {e}")))?;
+    }
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (13, NOW())")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Applies SQLite V13 on one connection so schema and version commit together.
+async fn apply_sqlite_v13(pool: &sqlx::SqlitePool) -> Result<(), StorageError> {
+    let mut conn = pool.acquire().await?;
+    let applied: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 13")
+            .fetch_optional(&mut *conn)
+            .await?;
+    if applied.is_some() {
+        return Ok(());
+    }
+    let outcome = sqlite_v13_in_tx(&mut conn).await;
+    if outcome.is_err() && sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+        conn.close_on_drop();
+    }
+    outcome
+}
+
+async fn sqlite_v13_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), StorageError> {
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let applied: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 13")
+            .fetch_optional(&mut *conn)
+            .await?;
+    if applied.is_some() {
+        sqlx::query("ROLLBACK").execute(&mut *conn).await?;
+        return Ok(());
+    }
+    for stmt in &split_statements(SQLITE_MIGRATION_V13) {
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| StorageError::Migration(format!("V13 failed: {e}")))?;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (13, ?1)")
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("COMMIT").execute(&mut *conn).await?;
+    Ok(())
+}
+
 /// Advisory lock key serializing concurrent PostgreSQL V9 runs.
 const PG_V9_LOCK: i64 = 0x7a38_7275_6e39;
 
@@ -1821,6 +1908,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
     apply_pg_v10(pool).await?;
     apply_pg_v11(pool).await?;
     apply_pg_v12(pool).await?;
+    apply_pg_v13(pool).await?;
 
     Ok(())
 }
@@ -1979,6 +2067,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
     apply_sqlite_v10(pool).await?;
     apply_sqlite_v11(pool).await?;
     apply_sqlite_v12(pool).await?;
+    apply_sqlite_v13(pool).await?;
 
     Ok(())
 }
@@ -2000,7 +2089,7 @@ mod integration_schema_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
 
         for table in [
             "integration_accounts",

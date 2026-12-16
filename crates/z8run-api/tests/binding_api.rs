@@ -183,7 +183,7 @@ async fn create_flow(c: &Client, token: &str, nodes: Vec<Value>) -> String {
             "PUT",
             &format!("/api/v1/flows/{id}"),
             token,
-            Some(json!({"canvas_nodes": nodes, "canvas_edges": []})),
+            Some(json!({"expected_revision": 1, "canvas_nodes": nodes, "canvas_edges": []})),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");

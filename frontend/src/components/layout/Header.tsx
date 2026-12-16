@@ -1,8 +1,11 @@
 import { flowsApi } from "@/api/flows";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { useEngineStore } from "@/hooks/useEngineSocket";
 import { canEdit } from "@/lib/returnTo";
+import type { FlowPresenceUser } from "@/lib/schemas";
 import { useAuthStore } from "@/stores/authStore";
 import { useFlowStore } from "@/stores/flowStore";
+import { usePresenceStore } from "@/stores/presenceStore";
 import { useReactFlow } from "@xyflow/react";
 import {
   AlertTriangle,
@@ -17,6 +20,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { WorkspaceSelector } from "./WorkspaceSelector";
 
+const EMPTY_PRESENCE_USERS: FlowPresenceUser[] = [];
+
+function userInitials(username: string): string {
+  const parts = username
+    .trim()
+    .split(/[\s._-]+/)
+    .filter(Boolean);
+  return (
+    parts.length > 1
+      ? `${parts[0]?.[0] ?? ""}${parts.at(-1)?.[0] ?? ""}`
+      : username.slice(0, 2)
+  ).toUpperCase();
+}
+
 export function Header() {
   const flowName = useFlowStore((s) => s.flowName);
   const flowId = useFlowStore((s) => s.flowId);
@@ -26,6 +43,10 @@ export function Header() {
   const loadError = useFlowStore((s) => s.loadError);
   const saveFlow = useFlowStore((s) => s.saveFlow);
   const setFlowName = useFlowStore((s) => s.setFlowName);
+  const saveConflict = useFlowStore((s) => s.saveConflict);
+  const setRevision = useFlowStore((s) => s.setRevision);
+  const setSaveConflict = useFlowStore((s) => s.setSaveConflict);
+  const setSaveError = useFlowStore((s) => s.setSaveError);
   const running = useEngineStore((s) => s.running);
   const deployed = useFlowStore((s) => s.deployed);
   const setDeployed = useFlowStore((s) => s.setDeployed);
@@ -36,10 +57,18 @@ export function Header() {
   const reactFlow = useReactFlow();
   // Viewers read only; the backend enforces this regardless.
   const editable = canEdit(useAuthStore((s) => s.user?.workspace_role));
+  const currentUserId = useAuthStore((s) => s.user?.id);
+  const presenceUsers = usePresenceStore(
+    (s) => s.usersByFlow[flowId ?? ""] ?? EMPTY_PRESENCE_USERS,
+  );
+  const otherEditors = presenceUsers
+    .filter((user) => user.user_id !== currentUserId)
+    .slice(0, 5);
 
   const [editing, setEditing] = useState(false);
   const [editValue, setEditValue] = useState(flowName);
   const inputRef = useRef<HTMLInputElement>(null);
+  const [overwriting, setOverwriting] = useState(false);
 
   useEffect(() => {
     if (editing && inputRef.current) {
@@ -52,6 +81,42 @@ export function Header() {
     const viewport = reactFlow.getViewport();
     saveFlow(viewport);
   }, [reactFlow, saveFlow]);
+
+  const dismissConflict = useCallback(() => {
+    setSaveConflict(null);
+    setSaveError("Your changes remain unsaved until you reload or overwrite.");
+  }, [setSaveConflict, setSaveError]);
+
+  const overwriteConflict = useCallback(async () => {
+    if (!flowId || overwriting) return;
+    setOverwriting(true);
+    try {
+      const latest = await flowsApi.get(flowId);
+      if (useFlowStore.getState().flowId !== flowId) return;
+      setRevision(latest.revision);
+      setSaveConflict(null);
+      setSaveError(null);
+      await saveFlow(reactFlow.getViewport());
+    } catch (err) {
+      if (useFlowStore.getState().flowId === flowId) {
+        setSaveError(
+          err instanceof Error
+            ? err.message
+            : "Failed to refresh flow revision",
+        );
+      }
+    } finally {
+      setOverwriting(false);
+    }
+  }, [
+    flowId,
+    overwriting,
+    reactFlow,
+    saveFlow,
+    setRevision,
+    setSaveConflict,
+    setSaveError,
+  ]);
 
   const commitRename = () => {
     const trimmed = editValue.trim();
@@ -109,6 +174,23 @@ export function Header() {
             <span className="text-[10px] text-amber-400 ml-1">(unsaved)</span>
           )}
         </div>
+        {otherEditors.length > 0 && (
+          <ul
+            aria-label="Other users in this flow"
+            className="flex list-none items-center -space-x-2"
+          >
+            {otherEditors.map((user) => (
+              <li
+                key={user.user_id}
+                title={user.username}
+                aria-label={`In this flow: ${user.username}`}
+                className="flex h-6 w-6 items-center justify-center rounded-full border border-slate-900 bg-slate-700 text-[10px] font-medium text-slate-200"
+              >
+                {userInitials(user.username)}
+              </li>
+            ))}
+          </ul>
+        )}
         <WorkspaceSelector />
 
         {/* Connection status */}
@@ -166,7 +248,7 @@ export function Header() {
         <button
           type="button"
           onClick={handleSave}
-          disabled={!editable || saving || !dirty}
+          disabled={!editable || saving || !dirty || saveConflict !== null}
           className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition-colors ${
             dirty
               ? "text-white bg-blue-600 hover:bg-blue-700"
@@ -184,12 +266,13 @@ export function Header() {
         </button>
         <button
           type="button"
-          disabled={!editable || running || !flowId}
+          disabled={!editable || running || !flowId || saveConflict !== null}
           onClick={async () => {
             if (!flowId) return;
             // Auto-save before deploy
             if (dirty) {
               await saveFlow(reactFlow.getViewport());
+              if (useFlowStore.getState().dirty) return;
             }
             try {
               // Clear old mapping so new events get queued until fresh map arrives
@@ -261,6 +344,29 @@ export function Header() {
           <span>Stop</span>
         </button>
       </div>
+      <ConfirmDialog
+        open={saveConflict !== null}
+        title="This flow was changed by someone else"
+        subtitle="Your local edits are not saved."
+        confirmLabel="Overwrite"
+        variant="primary"
+        loading={saving || overwriting}
+        onConfirm={overwriteConflict}
+        onCancel={dismissConflict}
+      >
+        <p>
+          The saved flow is now at revision {saveConflict?.current_revision}.
+          Reload to discard your edits, or overwrite it with this canvas.
+        </p>
+        <button
+          type="button"
+          disabled={saving || overwriting}
+          onClick={() => window.location.reload()}
+          className="mt-3 text-sm font-medium text-z8-400 underline underline-offset-2 hover:text-z8-300 disabled:opacity-50"
+        >
+          Reload
+        </button>
+      </ConfirmDialog>
     </header>
   );
 }

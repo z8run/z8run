@@ -1,6 +1,6 @@
 import { flowsApi } from "@/api/flows";
 import { Header } from "@/components/layout/Header";
-import { useEngineSocket } from "@/hooks/useEngineSocket";
+import { useEngineSocket, useEngineStore } from "@/hooks/useEngineSocket";
 import { canEdit } from "@/lib/returnTo";
 import { useAuthStore } from "@/stores/authStore";
 import { useFlowStore } from "@/stores/flowStore";
@@ -32,6 +32,8 @@ function EditorInner() {
   const saveFlow = useFlowStore((s) => s.saveFlow);
   const sidebarOpen = useUIStore((s) => s.sidebarOpen);
   const reactFlow = useReactFlow();
+  const sendPresence = useEngineSocket();
+  const wsConnected = useEngineStore((state) => state.connected);
 
   // Load flow from backend (including saved canvas state). Plugin nodes are
   // loaded first so saved plugin nodes can be enriched like built-ins.
@@ -71,7 +73,7 @@ function EditorInner() {
           return node;
         });
         const edges = (flow.canvas_edges ?? []) as Edge[];
-        setFlow(flow.id, flow.name, nodes, edges);
+        setFlow(flow.id, flow.name, nodes, edges, flow.revision);
         useFlowStore.getState().setDeployed(flow.deployed === true);
       })
       .catch(async (err: unknown) => {
@@ -104,6 +106,11 @@ function EditorInner() {
       cancelled = true;
     };
   }, [activeWorkspaceId, id, setFlow, setLoadError]);
+  useEffect(() => {
+    if (!id || !wsConnected) return;
+    sendPresence("join", id);
+    return () => sendPresence("leave", id);
+  }, [id, sendPresence, wsConnected]);
 
   // Ctrl+S / Cmd+S keyboard shortcut
   const handleKeyDown = useCallback(
@@ -123,9 +130,6 @@ function EditorInner() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [handleKeyDown]);
-
-  // Connect to WebSocket for engine events
-  useEngineSocket();
 
   return (
     <div className="h-screen flex flex-col">

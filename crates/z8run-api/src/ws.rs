@@ -10,13 +10,14 @@ use axum::{
     routing::get,
     Router,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::time::{interval, Duration};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::auth::decode_jwt;
+use crate::presence::PresenceUser;
 use crate::state::AppState;
 use z8run_core::engine::EngineEvent;
 
@@ -79,13 +80,13 @@ async fn ws_handler(
 
     // Same checks as the REST middlewares: the user must still exist and be a
     // live member of the token's workspace.
-    match state.user_storage.get_user_by_id(claims.sub).await {
-        Ok(_) => {}
+    let user = match state.user_storage.get_user_by_id(claims.sub).await {
+        Ok(user) => user,
         Err(z8run_storage::StorageError::UserNotFound(_)) => {
             return (StatusCode::UNAUTHORIZED, "Unknown user").into_response();
         }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    };
     match state
         .workspaces
         .get_workspace_role(claims.workspace_id, claims.sub)
@@ -102,14 +103,14 @@ async fn ws_handler(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 
-    let (user_id, workspace_id) = (claims.sub, claims.workspace_id);
+    let (user_id, workspace_id, username) = (claims.sub, claims.workspace_id, user.username);
     // When the client authenticated via subprotocol, echo it back so the
     // handshake completes; cookie-authenticated clients need no subprotocol.
     if subprotocol_token.is_some() {
         ws.protocols([AUTH_PROTOCOL])
-            .on_upgrade(move |socket| handle_socket(socket, state, user_id, workspace_id))
+            .on_upgrade(move |socket| handle_socket(socket, state, user_id, workspace_id, username))
     } else {
-        ws.on_upgrade(move |socket| handle_socket(socket, state, user_id, workspace_id))
+        ws.on_upgrade(move |socket| handle_socket(socket, state, user_id, workspace_id, username))
     }
 }
 
@@ -249,8 +250,11 @@ async fn handle_socket(
     state: Arc<AppState>,
     user_id: Uuid,
     workspace_id: Uuid,
+    username: String,
 ) {
     info!(user_id = %user_id, workspace_id = %workspace_id, "New WebSocket connection established");
+    let conn_id = Uuid::now_v7();
+    let mut presence_rx = state.presence.subscribe();
 
     // Subscribe to engine events
     let mut event_rx = state.engine.subscribe_events();
@@ -262,6 +266,7 @@ async fn handle_socket(
     let mut ping_interval = interval(Duration::from_secs(30));
     ping_interval.tick().await; // consume the immediate first tick
     let mut flow_in_workspace: HashMap<Uuid, bool> = HashMap::new();
+    let mut joined_flows = HashSet::new();
 
     loop {
         tokio::select! {
@@ -285,7 +290,57 @@ async fn handle_socket(
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        debug!(text = %text, "Client message received");
+                        if text.len() > 4096 {
+                            debug!("Ignoring oversized WebSocket client message");
+                            continue;
+                        }
+                        let message = match serde_json::from_str::<serde_json::Value>(&text) {
+                            Ok(message) => message,
+                            Err(_) => {
+                                debug!(text = %text, "Client message received");
+                                continue;
+                            }
+                        };
+                        match message.get("type").and_then(serde_json::Value::as_str) {
+                            Some("presence.join") | Some("presence.leave") => {
+                                let Some(flow_id) = message
+                                    .get("flow_id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(|value| Uuid::parse_str(value).ok())
+                                else {
+                                    debug!("Ignoring presence message with invalid flow id");
+                                    continue;
+                                };
+                                if message["type"] == "presence.join" {
+                                    if joined_flows.contains(&flow_id) || joined_flows.len() >= 16 {
+                                        continue;
+                                    }
+                                    if !still_authorized(&state, user_id, workspace_id).await {
+                                        let _ = socket.send(Message::Close(None)).await;
+                                        break;
+                                    }
+                                    match state.storage.get_flow_workspace(flow_id).await {
+                                        Ok(flow_workspace) if flow_workspace == workspace_id => {
+                                            joined_flows.insert(flow_id);
+                                            let _ = state.presence.join(
+                                                conn_id,
+                                                flow_id,
+                                                workspace_id,
+                                                PresenceUser {
+                                                    user_id,
+                                                    username: username.clone(),
+                                                },
+                                            );
+                                        }
+                                        Ok(_) | Err(z8run_storage::StorageError::FlowNotFound(_)) => {}
+                                        Err(error) => warn!(%error, "Presence join validation failed"),
+                                    }
+                                } else if joined_flows.remove(&flow_id) {
+                                    let _ = state.presence.leave(conn_id, flow_id);
+                                }
+                            }
+                            _ => debug!(text = %text, "Client message received"),
+                        }
                     }
                     Some(Ok(Message::Pong(_))) => {
                         // Client responded to our ping - connection is alive
@@ -302,6 +357,33 @@ async fn handle_socket(
                         break;
                     }
                     _ => {}
+                }
+            }
+
+            update = presence_rx.recv() => {
+                match update {
+                    Ok(update) if update.workspace_id == workspace_id => {
+                        if !still_authorized(&state, user_id, workspace_id).await {
+                            info!(user_id = %user_id, "WebSocket closed: membership revoked");
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
+                        }
+                        let text = serde_json::to_string(&serde_json::json!({
+                            "type": "flow_presence",
+                            "flow_id": update.flow_id.to_string(),
+                            "users": update.users,
+                        }))
+                        .unwrap_or_default();
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            warn!("Failed to send presence update to WebSocket client");
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(lagged = n, "WebSocket presence receiver lagged");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
 
@@ -353,5 +435,6 @@ async fn handle_socket(
         }
     }
 
+    let _ = state.presence.leave_all(conn_id);
     info!("WebSocket handler exiting");
 }
