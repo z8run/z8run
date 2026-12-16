@@ -987,6 +987,9 @@ async fn login_workspace_for_return(
 fn safe_oidc_return_to(value: Option<&str>) -> String {
     value
         .and_then(|value| {
+            if let Some(token) = value.strip_prefix("/invite/") {
+                return crate::workspace::is_invite_token(token).then(|| value.to_owned());
+            }
             value
                 .strip_prefix("/flow/")
                 .and_then(|id| Uuid::parse_str(id).ok())
@@ -1045,6 +1048,15 @@ pub fn auth_protected_routes() -> Router<Arc<AppState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_oidc_return_to_accepts_invites_only_with_valid_tokens() {
+        let invite = format!("/invite/z8inv_{}", "A".repeat(43));
+        assert_eq!(safe_oidc_return_to(Some(&invite)), invite);
+        assert_eq!(safe_oidc_return_to(Some("/invite/../x")), "/");
+        assert_eq!(safe_oidc_return_to(Some("/invite/z8inv_short")), "/");
+        assert_eq!(safe_oidc_return_to(Some("//evil.test")), "/");
+    }
 
     #[test]
     fn session_cookie_is_http_only_and_secure_when_asked() {

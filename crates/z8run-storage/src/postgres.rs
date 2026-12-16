@@ -9,9 +9,9 @@ use crate::repository::{
     personal_workspace_id, plan_group_memberships, ExecutionRecord, ExecutionRepository,
     FlowRepository, GroupMembershipChange, HookRoute, IntegrationIngressContext,
     IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState,
-    IntegrationRunStatus, MembershipSource, UserRecord, UserRepository, Workspace,
-    WorkspaceGroupMapping, WorkspaceHookMatch, WorkspaceMembership, WorkspaceRepository,
-    WorkspaceRole,
+    IntegrationRunStatus, InviteAcceptOutcome, InvitePreview, MembershipSource, NewInvite,
+    UserRecord, UserRepository, Workspace, WorkspaceGroupMapping, WorkspaceHookMatch,
+    WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
 };
 use crate::{conflict_or_db, oidc_username, StorageError};
 
@@ -1038,6 +1038,174 @@ impl WorkspaceRepository for PgStorage {
         }
     }
 
+    async fn list_workspace_members(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<WorkspaceMember>, StorageError> {
+        let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            r#"SELECT u.id, u.email, u.username, m.role, m.source
+               FROM workspace_members m JOIN users u ON u.id = m.user_id
+               WHERE m.workspace_id = $1
+               ORDER BY CASE m.role WHEN 'owner' THEN 0 ELSE 1 END, u.username"#,
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, email, username, role, source)| {
+                Ok(WorkspaceMember {
+                    user_id: parse_uuid(&id)?,
+                    email,
+                    username,
+                    role: WorkspaceRole::parse(&role)?,
+                    source: MembershipSource::parse(&source)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn create_workspace_invite(
+        &self,
+        invite: NewInvite,
+    ) -> Result<WorkspaceInvite, StorageError> {
+        let now = chrono::Utc::now();
+        sqlx::query(
+            "INSERT INTO workspace_invites (id, workspace_id, token_hash, invited_email, role, created_by, max_uses, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(invite.id.to_string())
+        .bind(invite.workspace_id.to_string())
+        .bind(&invite.token_hash)
+        .bind(&invite.invited_email)
+        .bind(invite.role.as_str())
+        .bind(invite.created_by.to_string())
+        .bind(invite.max_uses)
+        .bind(invite.expires_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| conflict_or_db(e, "invite token collision"))?;
+        Ok(WorkspaceInvite {
+            id: invite.id,
+            workspace_id: invite.workspace_id,
+            invited_email: invite.invited_email,
+            role: invite.role,
+            created_by: invite.created_by,
+            max_uses: invite.max_uses,
+            uses_count: 0,
+            expires_at: invite.expires_at,
+            revoked_at: None,
+            created_at: now,
+        })
+    }
+
+    async fn list_workspace_invites(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<WorkspaceInvite>, StorageError> {
+        type Row = (
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<i64>,
+            i64,
+            chrono::DateTime<chrono::Utc>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            chrono::DateTime<chrono::Utc>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, invited_email, role, created_by, max_uses::BIGINT, uses_count::BIGINT, expires_at, revoked_at, created_at FROM workspace_invites WHERE workspace_id = $1 ORDER BY created_at DESC, id DESC",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(WorkspaceInvite {
+                    id: parse_uuid(&r.0)?,
+                    workspace_id,
+                    invited_email: r.1,
+                    role: WorkspaceRole::parse(&r.2)?,
+                    created_by: parse_uuid(&r.3)?,
+                    max_uses: r.4,
+                    uses_count: r.5,
+                    expires_at: r.6,
+                    revoked_at: r.7,
+                    created_at: r.8,
+                })
+            })
+            .collect()
+    }
+
+    async fn revoke_workspace_invite(
+        &self,
+        workspace_id: Uuid,
+        invite_id: Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        let result = sqlx::query(
+            "UPDATE workspace_invites SET revoked_at = $3 WHERE id = $1 AND workspace_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(invite_id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn get_invite_preview(
+        &self,
+        token_hash: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<InvitePreview>, StorageError> {
+        let row: Option<(
+            String,
+            String,
+            String,
+            chrono::DateTime<chrono::Utc>,
+            Option<String>,
+        )> = sqlx::query_as(
+            r#"SELECT i.workspace_id, w.name, i.role, i.expires_at, i.invited_email
+               FROM workspace_invites i JOIN workspaces w ON w.id = i.workspace_id
+               WHERE i.token_hash = $1 AND i.revoked_at IS NULL
+                 AND (i.max_uses IS NULL OR i.uses_count < i.max_uses)"#,
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((workspace_id, workspace_name, role, expires_at, invited_email)) = row else {
+            return Ok(None);
+        };
+        if expires_at <= now {
+            return Ok(None);
+        }
+        Ok(Some(InvitePreview {
+            workspace_id: parse_uuid(&workspace_id)?,
+            workspace_name,
+            role: WorkspaceRole::parse(&role)?,
+            expires_at,
+            invited_email,
+        }))
+    }
+
+    async fn accept_workspace_invite(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+        user_email: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<InviteAcceptOutcome, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let outcome = pg_accept_invite(&mut tx, token_hash, user_id, user_email, now).await?;
+        if matches!(outcome, InviteAcceptOutcome::Accepted { .. }) {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        Ok(outcome)
+    }
+
     async fn list_group_mappings(
         &self,
         workspace_id: Uuid,
@@ -1618,4 +1786,65 @@ impl UserRepository for PgStorage {
         .ok_or(StorageError::UserNotFound(username.to_string()))?;
         user_record(row)
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct PgInviteAcceptRow {
+    id: String,
+    workspace_id: String,
+    invited_email: Option<String>,
+    role: String,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    usable: bool,
+}
+
+async fn pg_accept_invite(
+    conn: &mut sqlx::PgConnection,
+    token_hash: &str,
+    user_id: Uuid,
+    user_email: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<InviteAcceptOutcome, StorageError> {
+    let row: Option<PgInviteAcceptRow> = sqlx::query_as(
+        r#"SELECT id, workspace_id, invited_email, role, expires_at,
+                  (revoked_at IS NULL AND (max_uses IS NULL OR uses_count < max_uses)) AS usable
+           FROM workspace_invites WHERE token_hash = $1 FOR UPDATE"#,
+    )
+    .bind(token_hash)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(InviteAcceptOutcome::Invalid);
+    };
+    if !row.usable || row.expires_at <= now {
+        return Ok(InviteAcceptOutcome::Invalid);
+    }
+    if row
+        .invited_email
+        .as_ref()
+        .is_some_and(|email| !email.eq_ignore_ascii_case(user_email))
+    {
+        return Ok(InviteAcceptOutcome::EmailMismatch);
+    }
+    let role = WorkspaceRole::parse(&row.role)?;
+    let inserted = sqlx::query(
+        "INSERT INTO workspace_members (workspace_id, user_id, role, created_at, source) VALUES ($1, $2, $3, $4, 'manual') ON CONFLICT DO NOTHING",
+    )
+    .bind(&row.workspace_id)
+    .bind(user_id.to_string())
+    .bind(role.as_str())
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(InviteAcceptOutcome::AlreadyMember);
+    }
+    sqlx::query("UPDATE workspace_invites SET uses_count = uses_count + 1 WHERE id = $1")
+        .bind(&row.id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(InviteAcceptOutcome::Accepted {
+        workspace_id: parse_uuid(&row.workspace_id)?,
+        role,
+    })
 }

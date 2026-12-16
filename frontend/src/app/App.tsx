@@ -3,6 +3,7 @@ import { RegisterPage } from "@/features/auth/RegisterPage";
 import { EditorPage } from "@/features/editor/EditorPage";
 import { FlowListPage } from "@/features/flows/FlowListPage";
 import { VaultPage } from "@/features/vault/VaultPage";
+import { AcceptInvitePage } from "@/features/workspace/AcceptInvitePage";
 import { WorkspaceSettingsPage } from "@/features/workspace/WorkspaceSettingsPage";
 import { loginUrl } from "@/lib/returnTo";
 import { useAuthStore } from "@/stores/authStore";
@@ -72,6 +73,14 @@ export function App() {
           element={
             <ProtectedRoute>
               <WorkspaceSettingsPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/invite/:token"
+          element={
+            <ProtectedRoute>
+              <AcceptInvitePage />
             </ProtectedRoute>
           }
         />
