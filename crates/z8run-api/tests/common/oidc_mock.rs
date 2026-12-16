@@ -79,6 +79,8 @@ pub struct Identity {
     pub email: String,
     pub email_verified: bool,
     pub tamper: Tamper,
+    /// Raw `groups` ID-token claim; omitted when `None`.
+    pub groups: Option<Value>,
 }
 
 impl Identity {
@@ -88,7 +90,13 @@ impl Identity {
             email: email.to_owned(),
             email_verified: true,
             tamper: Tamper::None,
+            groups: None,
         }
+    }
+
+    pub fn with_groups(mut self, groups: Value) -> Self {
+        self.groups = Some(groups);
+        self
     }
 
     pub fn unverified(mut self) -> Self {
@@ -264,6 +272,9 @@ impl MockOidc {
             form.push(("email_verified".into(), "on".into()));
         }
         form.push(("tamper".into(), identity.tamper.as_str().into()));
+        if let Some(groups) = &identity.groups {
+            form.push(("groups".into(), groups.to_string()));
+        }
         let res = self
             .http
             .post(format!("{}/authorize", self.issuer))
@@ -415,6 +426,7 @@ struct Decision {
     email: Option<String>,
     email_verified: Option<String>,
     tamper: Option<String>,
+    groups: Option<String>,
     deny: Option<String>,
 }
 
@@ -454,6 +466,10 @@ async fn authorize_decision(State(s): State<Arc<Inner>>, Form(d): Form<Decision>
                 email: email.to_owned(),
                 email_verified: d.email_verified.is_some(),
                 tamper,
+                groups: d
+                    .groups
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok()),
             },
             issued: Instant::now(),
         },
@@ -549,7 +565,7 @@ async fn token(
         Tamper::Expired => (now - 7200, now - 3600),
         _ => (now, now + 300),
     };
-    let claims = json!({
+    let mut claims = json!({
         "iss": if id.tamper == Tamper::WrongIssuer { format!("{}/other", s.issuer) } else { s.issuer.clone() },
         "sub": id.sub,
         "aud": if id.tamper == Tamper::WrongAudience { "another-client".to_owned() } else { s.cfg.client_id.clone() },
@@ -559,6 +575,9 @@ async fn token(
         "email": id.email,
         "email_verified": id.email_verified,
     });
+    if let Some(groups) = &id.groups {
+        claims["groups"] = groups.clone();
+    }
     let id_token = {
         let k = s.keys.lock().expect("keys lock");
         if id.tamper == Tamper::Hs256 {

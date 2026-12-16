@@ -533,6 +533,23 @@ pub trait UserRepository: Send + Sync {
         subject: &str,
     ) -> Result<(), StorageError>;
 
+    /// Stores the last-seen IdP groups for an identity. No-op when the
+    /// identity does not exist.
+    async fn record_oidc_groups(
+        &self,
+        issuer: &str,
+        subject: &str,
+        groups: &[String],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError>;
+
+    /// Last-seen IdP groups for an identity (`None` when the identity is unknown).
+    async fn get_oidc_groups(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<Vec<String>>, StorageError>;
+
     /// The user an OIDC identity is linked to, if any.
     async fn get_user_by_oidc_identity(
         &self,

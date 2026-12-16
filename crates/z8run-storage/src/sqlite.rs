@@ -1277,6 +1277,45 @@ impl UserRepository for SqliteStorage {
         Ok(())
     }
 
+    async fn record_oidc_groups(
+        &self,
+        issuer: &str,
+        subject: &str,
+        groups: &[String],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), StorageError> {
+        let json = serde_json::to_string(groups)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        sqlx::query(
+            "UPDATE oidc_identities SET groups_json = ?3, groups_updated_at = ?4 WHERE issuer = ?1 AND subject = ?2",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .bind(json)
+        .bind(at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_oidc_groups(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<Vec<String>>, StorageError> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT groups_json FROM oidc_identities WHERE issuer = ?1 AND subject = ?2",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(json,)| {
+            serde_json::from_str(&json).map_err(|e| StorageError::Serialization(e.to_string()))
+        })
+        .transpose()
+    }
+
     async fn get_user_by_oidc_identity(
         &self,
         issuer: &str,
@@ -2609,6 +2648,38 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+
+        // Groups snapshot: defaults empty, replaced on record, unknown identity is a no-op.
+        assert_eq!(
+            storage
+                .get_oidc_groups("https://idp", "sub-1")
+                .await
+                .unwrap(),
+            Some(vec![])
+        );
+        let groups = vec!["eng".to_owned(), "ops".to_owned()];
+        storage
+            .record_oidc_groups("https://idp", "sub-1", &groups, chrono::Utc::now())
+            .await
+            .unwrap();
+        storage
+            .record_oidc_groups("https://idp", "nobody", &groups, chrono::Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_oidc_groups("https://idp", "sub-1")
+                .await
+                .unwrap(),
+            Some(groups)
+        );
+        assert_eq!(
+            storage
+                .get_oidc_groups("https://idp", "nobody")
+                .await
+                .unwrap(),
+            None
+        );
 
         // No implicit linking: an existing email or identity is a conflict
         // that leaves no partial user or workspace behind.

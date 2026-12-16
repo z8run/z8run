@@ -32,7 +32,11 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "issuer": { "type": "string" },
-        "clientId": { "type": "string" }
+        "clientId": { "type": "string" },
+        "only": { "type": "boolean" },
+        "buttonLabel": { "type": "string", "maxLength": 64 },
+        "scopes": { "type": "string" },
+        "groupsClaim": { "type": "string", "maxLength": 64 }
       }
     },
     "extraEnv": { "type": "array" },

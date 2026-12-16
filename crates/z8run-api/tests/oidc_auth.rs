@@ -21,6 +21,7 @@ use oidc_mock::{pkce_challenge, Identity, MockConfig, MockOidc, Tamper};
 use z8run_api::oidc::{OidcConfig, OidcProvider};
 use z8run_api::{build_router, state::AppState};
 use z8run_storage::credential_vault::SqliteCredentialVault;
+use z8run_storage::repository::UserRepository;
 use z8run_storage::sqlite::SqliteStorage;
 
 const JWT_SECRET: &str = "oidc-auth-test-jwt-secret";
@@ -417,7 +418,10 @@ async fn oidc_sign_in_scenarios() {
     let r = get(&plain, "/auth/providers", &[]).await;
     assert_eq!(
         (r.status, &r.body),
-        (StatusCode::OK, &json!({"oidc_enabled": false}))
+        (
+            StatusCode::OK,
+            &json!({"oidc_enabled": false, "local_enabled": true, "oidc_button_label": null})
+        )
     );
     assert_eq!(
         get(&plain, "/auth/oidc/start", &[]).await.status,
@@ -473,7 +477,14 @@ async fn oidc_sign_in_scenarios() {
     let app = build_router(Arc::clone(&state));
 
     let r = get(&app, "/auth/providers", &[]).await;
-    assert_eq!(r.body, json!({"oidc_enabled": true}));
+    assert_eq!(
+        r.body,
+        json!({
+            "oidc_enabled": true,
+            "local_enabled": true,
+            "oidc_button_label": "Continue with single sign-on",
+        })
+    );
     // Local login still works next to SSO.
     assert_eq!(
         local_login(&app, "plainuser", "password123").await.status,
@@ -511,6 +522,29 @@ async fn oidc_sign_in_scenarios() {
         .await
         .status,
         StatusCode::UNAUTHORIZED
+    );
+
+    // --- Groups claim: stored sorted/deduplicated; refreshed on each login --
+    let store = SqliteStorage::from_pool(pool.clone());
+    let grouped =
+        Identity::new("sub-groups", "groups@idp.example").with_groups(json!(["ops", "eng", "eng"]));
+    assert_signed_in(&login(&app, &mock, "/", &grouped).await, "/");
+    assert_eq!(
+        store.get_oidc_groups(&issuer, "sub-groups").await.unwrap(),
+        Some(vec!["eng".to_owned(), "ops".to_owned()])
+    );
+    let regrouped = Identity::new("sub-groups", "groups@idp.example").with_groups(json!("solo"));
+    assert_signed_in(&login(&app, &mock, "/", &regrouped).await, "/");
+    assert_eq!(
+        store.get_oidc_groups(&issuer, "sub-groups").await.unwrap(),
+        Some(vec!["solo".to_owned()])
+    );
+    // A non-array claim is ignored, not trusted.
+    let junk = Identity::new("sub-groups", "groups@idp.example").with_groups(json!({"a": 1}));
+    assert_signed_in(&login(&app, &mock, "/", &junk).await, "/");
+    assert_eq!(
+        store.get_oidc_groups(&issuer, "sub-groups").await.unwrap(),
+        Some(vec![])
     );
 
     // --- Callback replay: second delivery of the same redirect --------------
@@ -779,5 +813,50 @@ async fn oidc_sign_in_scenarios() {
         mock.successful_exchanges(),
         exchanges,
         "expired attempt reached the token endpoint"
+    );
+
+    // --- OIDC-only mode: password sign-in and registration are refused ------
+    drop(app);
+    std::env::set_var("Z8_OIDC_ONLY", "1");
+    std::env::set_var("Z8_OIDC_BUTTON_LABEL", "Sign in with Keycloak");
+    let provider = OidcProvider::discover(OidcConfig::from_env().unwrap().unwrap())
+        .await
+        .expect("discover mock provider");
+    Arc::get_mut(&mut state)
+        .expect("router dropped, so the AppState has a single owner")
+        .oidc = Some(Arc::new(provider));
+    let app = build_router(Arc::clone(&state));
+    let r = get(&app, "/auth/providers", &[]).await;
+    assert_eq!(
+        r.body,
+        json!({
+            "oidc_enabled": true,
+            "local_enabled": false,
+            "oidc_button_label": "Sign in with Keycloak",
+        })
+    );
+    let r = local_login(&app, "plainuser", "password123").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        r.body["error"]["message"],
+        "Password sign-in is disabled; use single sign-on"
+    );
+    let r = post_json(
+        &app,
+        "/auth/register",
+        json!({"email": "new@example.com", "username": "newuser", "password": "password123"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // SSO still works.
+    assert_signed_in(
+        &login(
+            &app,
+            &mock,
+            "/",
+            &Identity::new("sub-only", "only@idp.example"),
+        )
+        .await,
+        "/",
     );
 }
