@@ -45,8 +45,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - A plugin named like a built-in node replaced it for every flow; such names are now refused at install and at startup
 
 ### Security
-- `cargo audit` exceptions: RSA Marvin (RUSTSEC-2023-0071; z8run performs no RSA private-key operations) and rumqttc's `rustls-webpki` 0.102.8 copy (RUSTSEC-2026-0049, RUSTSEC-2026-0382; used only as an error type while TLS verification uses patched 0.103.17); rationale is in `.cargo/audit.toml`.
-- Updated the Rust dependency lockfile for current RustSec advisories (including Wasmtime, SQLx/SQLite, zstd, serde_json and rustls); `cargo audit` passes with two allowed unmaintained-crate warnings. The rumqttc-only `rustls-webpki` 0.102.8 exception is documented in `.cargo/audit.toml`.
+- `cargo audit` exceptions: RSA Marvin (RUSTSEC-2023-0071; OpenID Connect only verifies ID tokens with IdP public keys, no private-key RSA operations) and rumqttc's `rustls-webpki` 0.102.8 copy (RUSTSEC-2026-0049, RUSTSEC-2026-0382; used only as an error type while TLS verification uses patched 0.103.17); rationale is in `.cargo/audit.toml`.
+- Refreshed Rust and frontend dependency locks for current advisories (SQLx 0.9, Rust 1.94 MSRV, AWS-LC JWT backend); `cargo audit` passes with two allowed unmaintained-crate warnings and `npm audit --audit-level=high` reports zero vulnerabilities.
 - Webhooks are bound to their trigger node and deployed snapshot, run only that branch, and reject unknown auth types (A-01, A-05)
 - Stopping a flow checks ownership and takes its hooks offline (A-02)
 - Flow nodes can no longer reach loopback, private or cloud-metadata addresses by default; the database node is confined (A-03, A-04)
