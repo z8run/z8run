@@ -6,10 +6,12 @@ use uuid::Uuid;
 use z8run_core::flow::Flow;
 
 use crate::repository::{
-    personal_workspace_id, ExecutionRecord, ExecutionRepository, FlowRepository, HookRoute,
-    IntegrationIngressContext, IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunClaim,
-    IntegrationRunState, IntegrationRunStatus, UserRecord, UserRepository, Workspace,
-    WorkspaceHookMatch, WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
+    personal_workspace_id, plan_group_memberships, ExecutionRecord, ExecutionRepository,
+    FlowRepository, GroupMembershipChange, HookRoute, IntegrationIngressContext,
+    IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState,
+    IntegrationRunStatus, MembershipSource, UserRecord, UserRepository, Workspace,
+    WorkspaceGroupMapping, WorkspaceHookMatch, WorkspaceMembership, WorkspaceRepository,
+    WorkspaceRole,
 };
 use crate::{conflict_or_db, oidc_username, StorageError};
 
@@ -1035,6 +1037,209 @@ impl WorkspaceRepository for PgStorage {
             None => Err(StorageError::UserNotFound(user_id.to_string())),
         }
     }
+
+    async fn list_group_mappings(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<WorkspaceGroupMapping>, StorageError> {
+        let rows: Vec<(String, String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "SELECT id, oidc_group, role, created_at FROM workspace_group_mappings WHERE workspace_id = $1 ORDER BY created_at, id",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, oidc_group, role, created_at)| {
+                Ok(WorkspaceGroupMapping {
+                    id: parse_uuid(&id)?,
+                    workspace_id,
+                    oidc_group,
+                    role: WorkspaceRole::parse(&role)?,
+                    created_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn create_group_mapping(
+        &self,
+        workspace_id: Uuid,
+        oidc_group: &str,
+        role: WorkspaceRole,
+        created_by: Option<Uuid>,
+    ) -> Result<WorkspaceGroupMapping, StorageError> {
+        let id = Uuid::now_v7();
+        let now = chrono::Utc::now();
+        sqlx::query(
+            "INSERT INTO workspace_group_mappings (id, workspace_id, oidc_group, role, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(oidc_group)
+        .bind(role.as_str())
+        .bind(created_by.map(|u| u.to_string()))
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| conflict_or_db(e, "group is already mapped in this workspace"))?;
+        Ok(WorkspaceGroupMapping {
+            id,
+            workspace_id,
+            oidc_group: oidc_group.to_string(),
+            role,
+            created_at: now,
+        })
+    }
+
+    async fn delete_group_mapping(
+        &self,
+        workspace_id: Uuid,
+        mapping_id: Uuid,
+    ) -> Result<(), StorageError> {
+        let result =
+            sqlx::query("DELETE FROM workspace_group_mappings WHERE id = $1 AND workspace_id = $2")
+                .bind(mapping_id.to_string())
+                .bind(workspace_id.to_string())
+                .execute(&self.pool)
+                .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::UserNotFound(mapping_id.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn reconcile_user_group_memberships(
+        &self,
+        user_id: Uuid,
+        groups: &[String],
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let existing = pg_user_memberships(&mut tx, user_id).await?;
+        let mappings = pg_mappings(&mut tx, None).await?;
+        let changes = plan_group_memberships(&existing, &mappings, groups);
+        pg_apply_changes(&mut tx, user_id, changes).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn reconcile_workspace_group_memberships(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let mappings = pg_mappings(&mut tx, Some(workspace_id)).await?;
+        let identities: Vec<(String, String)> =
+            sqlx::query_as("SELECT user_id, groups_json FROM oidc_identities")
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut groups_by_user: std::collections::HashMap<Uuid, Vec<String>> = Default::default();
+        for (user_id, json) in identities {
+            let groups: Vec<String> = serde_json::from_str(&json)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            groups_by_user
+                .entry(parse_uuid(&user_id)?)
+                .or_default()
+                .extend(groups);
+        }
+        let group_members: Vec<(String,)> = sqlx::query_as(
+            "SELECT user_id FROM workspace_members WHERE workspace_id = $1 AND source = 'oidc_group'",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        for (user_id,) in group_members {
+            groups_by_user.entry(parse_uuid(&user_id)?).or_default();
+        }
+        for (user_id, groups) in groups_by_user {
+            let existing: Vec<_> = pg_user_memberships(&mut tx, user_id)
+                .await?
+                .into_iter()
+                .filter(|(ws, _, _)| *ws == workspace_id)
+                .collect();
+            let changes = plan_group_memberships(&existing, &mappings, &groups);
+            pg_apply_changes(&mut tx, user_id, changes).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+async fn pg_user_memberships(
+    tx: &mut sqlx::PgConnection,
+    user_id: Uuid,
+) -> Result<Vec<(Uuid, WorkspaceRole, MembershipSource)>, StorageError> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT workspace_id, role, source FROM workspace_members WHERE user_id = $1",
+    )
+    .bind(user_id.to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+    rows.into_iter()
+        .map(|(ws, role, source)| {
+            Ok((
+                parse_uuid(&ws)?,
+                WorkspaceRole::parse(&role)?,
+                MembershipSource::parse(&source)?,
+            ))
+        })
+        .collect()
+}
+
+async fn pg_mappings(
+    tx: &mut sqlx::PgConnection,
+    workspace_id: Option<Uuid>,
+) -> Result<Vec<(Uuid, String, WorkspaceRole)>, StorageError> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT workspace_id, oidc_group, role FROM workspace_group_mappings WHERE $1::text IS NULL OR workspace_id = $1::text",
+    )
+    .bind(workspace_id.map(|w| w.to_string()))
+    .fetch_all(&mut *tx)
+    .await?;
+    rows.into_iter()
+        .map(|(ws, group, role)| Ok((parse_uuid(&ws)?, group, WorkspaceRole::parse(&role)?)))
+        .collect()
+}
+
+async fn pg_apply_changes(
+    tx: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    changes: Vec<GroupMembershipChange>,
+) -> Result<(), StorageError> {
+    for change in changes {
+        match change {
+            GroupMembershipChange::Insert(ws, role) => {
+                sqlx::query(
+                    "INSERT INTO workspace_members (workspace_id, user_id, role, created_at, source) VALUES ($1, $2, $3, $4, 'oidc_group') ON CONFLICT DO NOTHING",
+                )
+                .bind(ws.to_string())
+                .bind(user_id.to_string())
+                .bind(role.as_str())
+                .bind(chrono::Utc::now())
+                .execute(&mut *tx)
+                .await?;
+            }
+            GroupMembershipChange::SetRole(ws, role) => {
+                sqlx::query(
+                    "UPDATE workspace_members SET role = $3 WHERE workspace_id = $1 AND user_id = $2 AND source = 'oidc_group'",
+                )
+                .bind(ws.to_string())
+                .bind(user_id.to_string())
+                .bind(role.as_str())
+                .execute(&mut *tx)
+                .await?;
+            }
+            GroupMembershipChange::Delete(ws) => {
+                sqlx::query(
+                    "DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 AND source = 'oidc_group'",
+                )
+                .bind(ws.to_string())
+                .bind(user_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]

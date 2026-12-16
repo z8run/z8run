@@ -55,6 +55,21 @@ export const WorkspaceListResponseSchema = z.looseObject({
 });
 export type WorkspaceListResponse = z.infer<typeof WorkspaceListResponseSchema>;
 
+export const GroupMappingRoleSchema = z.enum(["editor", "viewer"]);
+export type GroupMappingRole = z.infer<typeof GroupMappingRoleSchema>;
+
+export const GroupMappingSchema = z.looseObject({
+  id: z.string(),
+  oidc_group: z.string(),
+  role: GroupMappingRoleSchema,
+  created_at: z.string(),
+});
+export type GroupMapping = z.infer<typeof GroupMappingSchema>;
+
+export const GroupMappingListSchema = z.looseObject({
+  mappings: z.array(GroupMappingSchema),
+});
+
 // ── Flows ────────────────────────────────────────────────
 
 export const FlowSummarySchema = z.looseObject({

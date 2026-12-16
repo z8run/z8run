@@ -2,7 +2,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { useFlowStore } from "@/stores/flowStore";
 import { ChevronDown } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 
 /** Native <select>: keyboard and screen-reader accessible out of the box. */
 export function WorkspaceSelector() {
@@ -69,6 +69,12 @@ export function WorkspaceSelector() {
           className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-slate-400"
         />
       </div>
+      <Link
+        to="/workspace/settings"
+        className="text-xs text-slate-400 hover:text-slate-200"
+      >
+        Settings
+      </Link>
       {error && (
         <span role="alert" className="text-xs text-red-400">
           {error}
