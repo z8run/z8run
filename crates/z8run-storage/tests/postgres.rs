@@ -12,8 +12,8 @@ use z8run_storage::migration::{
 use z8run_storage::postgres::PgStorage;
 use z8run_storage::repository::{
     personal_workspace_id, ExecutionRepository, FlowRepository, HookRoute, IntegrationKeyState,
-    IntegrationReceiptOutcome, IntegrationRunState, UserRecord, UserRepository, WorkspaceHookMatch,
-    WorkspaceRepository, WorkspaceRole,
+    IntegrationReceiptOutcome, IntegrationRunState, InviteAcceptOutcome, NewInvite, UserRecord,
+    UserRepository, WorkspaceHookMatch, WorkspaceRepository, WorkspaceRole,
 };
 use z8run_storage::StorageError;
 
@@ -1435,4 +1435,129 @@ async fn group_mapping_reconciliation_matrix() {
         pg.delete_group_mapping(ws, ops.id).await,
         Err(StorageError::UserNotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn workspace_invite_lifecycle() {
+    let pg = pg_or_skip!();
+    let owner_id = owner(&pg).await;
+    let ws = personal_workspace_id(owner_id);
+    let (a, a_email) = {
+        let id = owner(&pg).await;
+        (id, format!("{id}@example.com"))
+    };
+    let (b, _b_email) = {
+        let id = owner(&pg).await;
+        (id, format!("{id}@example.com"))
+    };
+    let now = chrono::Utc::now();
+    let mk = |hash: &str, email: Option<&str>, max: Option<i64>, ttl: i64| NewInvite {
+        id: Uuid::now_v7(),
+        workspace_id: ws,
+        token_hash: hash.to_string(),
+        invited_email: email.map(str::to_string),
+        role: WorkspaceRole::Editor,
+        created_by: owner_id,
+        max_uses: max,
+        expires_at: now + chrono::Duration::hours(ttl),
+    };
+    let h = Uuid::now_v7().simple().to_string();
+
+    // Expiry: a past invite is invalid for preview and accept.
+    pg.create_workspace_invite(mk(&format!("exp{h}"), None, Some(1), -1))
+        .await
+        .unwrap();
+    assert!(pg
+        .get_invite_preview(&format!("exp{h}"), now)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        pg.accept_workspace_invite(&format!("exp{h}"), a, &a_email, now)
+            .await
+            .unwrap(),
+        InviteAcceptOutcome::Invalid
+    );
+
+    // Revoke.
+    let rev = pg
+        .create_workspace_invite(mk(&format!("rev{h}"), None, Some(1), 1))
+        .await
+        .unwrap();
+    assert!(pg.revoke_workspace_invite(ws, rev.id, now).await.unwrap());
+    assert!(!pg.revoke_workspace_invite(ws, rev.id, now).await.unwrap());
+    assert_eq!(
+        pg.accept_workspace_invite(&format!("rev{h}"), a, &a_email, now)
+            .await
+            .unwrap(),
+        InviteAcceptOutcome::Invalid
+    );
+
+    // max_uses exhaustion with two users.
+    let one = format!("one{h}");
+    pg.create_workspace_invite(mk(&one, None, Some(1), 1))
+        .await
+        .unwrap();
+    assert!(pg.get_invite_preview(&one, now).await.unwrap().is_some());
+    assert_eq!(
+        pg.accept_workspace_invite(&one, a, &a_email, now)
+            .await
+            .unwrap(),
+        InviteAcceptOutcome::Accepted {
+            workspace_id: ws,
+            role: WorkspaceRole::Editor
+        }
+    );
+    assert_eq!(
+        pg.get_workspace_role(ws, a).await.unwrap(),
+        Some(WorkspaceRole::Editor)
+    );
+    assert_eq!(
+        pg.accept_workspace_invite(&one, b, &_b_email, now)
+            .await
+            .unwrap(),
+        InviteAcceptOutcome::Invalid
+    );
+    assert_eq!(pg.get_workspace_role(ws, b).await.unwrap(), None);
+
+    // Email pinning is case-insensitive; a mismatch consumes nothing.
+    let pinned = format!("pin{h}");
+    pg.create_workspace_invite(mk(&pinned, Some(&_b_email.to_uppercase()), Some(1), 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        pg.accept_workspace_invite(&pinned, owner_id, "x@example.com", now)
+            .await
+            .unwrap(),
+        InviteAcceptOutcome::EmailMismatch
+    );
+    assert!(matches!(
+        pg.accept_workspace_invite(&pinned, b, &_b_email, now)
+            .await
+            .unwrap(),
+        InviteAcceptOutcome::Accepted { .. }
+    ));
+
+    // Already a member does not consume a use.
+    let multi = format!("multi{h}");
+    pg.create_workspace_invite(mk(&multi, None, Some(2), 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        pg.accept_workspace_invite(&multi, a, &a_email, now)
+            .await
+            .unwrap(),
+        InviteAcceptOutcome::AlreadyMember
+    );
+    let listed = pg.list_workspace_invites(ws).await.unwrap();
+    let m = listed.iter().find(|i| i.max_uses == Some(2)).unwrap();
+    assert_eq!(m.uses_count, 0);
+
+    // Members list shows owner first with source.
+    let members = pg.list_workspace_members(ws).await.unwrap();
+    assert_eq!(members[0].user_id, owner_id);
+    assert_eq!(members[0].role, WorkspaceRole::Owner);
+    assert!(members
+        .iter()
+        .any(|m| m.user_id == a && m.role == WorkspaceRole::Editor));
 }

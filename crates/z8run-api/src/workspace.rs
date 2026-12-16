@@ -8,6 +8,7 @@
 
 use axum::body::Body;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::http::{HeaderValue, Request};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -16,7 +17,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
-use z8run_storage::repository::WorkspaceRole;
+use z8run_storage::repository::{InviteAcceptOutcome, NewInvite, WorkspaceInvite, WorkspaceRole};
 
 use crate::auth::Claims;
 use crate::error::ApiError;
@@ -88,8 +89,21 @@ pub async fn workspace_middleware(
 pub fn workspace_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/workspaces", get(list_workspaces).post(create_workspace))
-        .route("/workspaces/{id}/members", post(add_member))
+        .route(
+            "/workspaces/{id}/members",
+            get(list_members).post(add_member),
+        )
         .route("/workspaces/{id}/members/{user_id}", delete(remove_member))
+        .route(
+            "/workspaces/{id}/invites",
+            get(list_invites).post(create_invite),
+        )
+        .route(
+            "/workspaces/{id}/invites/{invite_id}",
+            delete(revoke_invite),
+        )
+        .route("/invites/{token}", get(invite_preview))
+        .route("/invites/{token}/accept", post(accept_invite))
         .route(
             "/workspaces/{id}/group-mappings",
             get(list_group_mappings).post(create_group_mapping),
@@ -287,4 +301,246 @@ async fn delete_group_mapping(
         .reconcile_workspace_group_memberships(workspace_id)
         .await?;
     Ok(Json(serde_json::json!({ "removed": mapping_id })))
+}
+
+const INVITE_PREFIX: &str = "z8inv_";
+const INVALID_INVITE: &str = "Invite is invalid or expired";
+
+/// True for `z8inv_` + 43 base64url characters (a 32-byte token).
+pub(crate) fn is_invite_token(token: &str) -> bool {
+    token.strip_prefix(INVITE_PREFIX).is_some_and(|rest| {
+        rest.len() == 43
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+fn invite_token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn invite_status(invite: &WorkspaceInvite, now: chrono::DateTime<chrono::Utc>) -> &'static str {
+    if invite.revoked_at.is_some() {
+        "revoked"
+    } else if invite.expires_at <= now {
+        "expired"
+    } else if invite.max_uses.is_some_and(|max| invite.uses_count >= max) {
+        "exhausted"
+    } else {
+        "active"
+    }
+}
+
+fn invite_json(invite: &WorkspaceInvite) -> serde_json::Value {
+    serde_json::json!({
+        "id": invite.id,
+        "role": invite.role,
+        "invited_email": invite.invited_email,
+        "max_uses": invite.max_uses,
+        "uses_count": invite.uses_count,
+        "expires_at": invite.expires_at,
+        "created_at": invite.created_at,
+        "status": invite_status(invite, chrono::Utc::now()),
+    })
+}
+
+/// GET /api/v1/workspaces/{id}/members (any member)
+async fn list_members(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(workspace_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state
+        .workspaces
+        .get_workspace_role(workspace_id, claims.sub)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Workspace not found"))?;
+    let members = state
+        .workspaces
+        .list_workspace_members(workspace_id)
+        .await?;
+    Ok(Json(serde_json::json!({ "members": members })))
+}
+
+/// Distinguishes an absent field (`None`) from an explicit `null` (`Some(None)`).
+fn present_or_null<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateInviteRequest {
+    role: WorkspaceRole,
+    email: Option<String>,
+    expires_in_hours: Option<i64>,
+    #[serde(default, deserialize_with = "present_or_null")]
+    max_uses: Option<Option<i64>>,
+}
+
+/// POST /api/v1/workspaces/{id}/invites (owner)
+///
+/// The token is returned once; only its SHA-256 is stored.
+async fn create_invite(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(workspace_id): Path<Uuid>,
+    Json(payload): Json<CreateInviteRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    use base64::Engine;
+    use rand::RngCore;
+
+    require_owner(&state, workspace_id, claims.sub).await?;
+    if payload.role == WorkspaceRole::Owner {
+        return Err(ApiError::bad_request("Role must be 'editor' or 'viewer'"));
+    }
+    let email = match payload.email.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(e) if e.len() <= 254 && e.contains('@') => Some(e.to_owned()),
+        Some(_) => return Err(ApiError::bad_request("Invalid email address")),
+    };
+    let hours = payload.expires_in_hours.unwrap_or(168);
+    if !(1..=720).contains(&hours) {
+        return Err(ApiError::bad_request(
+            "expires_in_hours must be between 1 and 720",
+        ));
+    }
+    let max_uses = match payload.max_uses {
+        None => Some(1),
+        Some(None) if email.is_none() => None,
+        Some(None) => {
+            return Err(ApiError::bad_request(
+                "Unlimited uses are only allowed for invites without an email",
+            ))
+        }
+        Some(Some(n)) if (1..=1000).contains(&n) => Some(n),
+        Some(Some(_)) => return Err(ApiError::bad_request("max_uses must be between 1 and 1000")),
+    };
+
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let token = format!(
+        "{INVITE_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    );
+    let invite = state
+        .workspaces
+        .create_workspace_invite(NewInvite {
+            id: Uuid::now_v7(),
+            workspace_id,
+            token_hash: invite_token_hash(&token),
+            invited_email: email,
+            role: payload.role,
+            created_by: claims.sub,
+            max_uses,
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(hours),
+        })
+        .await?;
+    let base = std::env::var("Z8_PUBLIC_BASE_URL").unwrap_or_default();
+    let url = format!("{}/invite/{token}", base.trim_end_matches('/'));
+    let mut body = invite_json(&invite);
+    body["token"] = token.into();
+    body["url"] = url.into();
+    Ok((StatusCode::CREATED, Json(body)))
+}
+
+/// GET /api/v1/workspaces/{id}/invites (owner)
+async fn list_invites(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(workspace_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_owner(&state, workspace_id, claims.sub).await?;
+    let invites: Vec<_> = state
+        .workspaces
+        .list_workspace_invites(workspace_id)
+        .await?
+        .iter()
+        .map(invite_json)
+        .collect();
+    Ok(Json(serde_json::json!({ "invites": invites })))
+}
+
+/// DELETE /api/v1/workspaces/{id}/invites/{invite_id} (owner)
+async fn revoke_invite(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path((workspace_id, invite_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_owner(&state, workspace_id, claims.sub).await?;
+    if !state
+        .workspaces
+        .revoke_workspace_invite(workspace_id, invite_id, chrono::Utc::now())
+        .await?
+    {
+        return Err(ApiError::not_found("Invite not found"));
+    }
+    Ok(Json(serde_json::json!({ "revoked": invite_id })))
+}
+
+/// GET /api/v1/invites/{token}
+async fn invite_preview(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !is_invite_token(&token) {
+        return Err(ApiError::not_found(INVALID_INVITE));
+    }
+    let preview = state
+        .workspaces
+        .get_invite_preview(&invite_token_hash(&token), chrono::Utc::now())
+        .await?
+        .ok_or_else(|| ApiError::not_found(INVALID_INVITE))?;
+    Ok(Json(serde_json::json!(preview)))
+}
+
+/// POST /api/v1/invites/{token}/accept
+async fn accept_invite(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(token): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !is_invite_token(&token) {
+        return Err(ApiError::not_found(INVALID_INVITE));
+    }
+    let user = state.user_storage.get_user_by_id(claims.sub).await?;
+    match state
+        .workspaces
+        .accept_workspace_invite(
+            &invite_token_hash(&token),
+            user.id,
+            &user.email,
+            chrono::Utc::now(),
+        )
+        .await?
+    {
+        InviteAcceptOutcome::Accepted { workspace_id, role } => Ok(Json(
+            serde_json::json!({ "workspace_id": workspace_id, "role": role }),
+        )),
+        InviteAcceptOutcome::Invalid => Err(ApiError::not_found(INVALID_INVITE)),
+        InviteAcceptOutcome::EmailMismatch => Err(ApiError::forbidden(
+            "This invite is for a different email address",
+        )),
+        InviteAcceptOutcome::AlreadyMember => Err(ApiError::conflict(
+            "You are already a member of this workspace",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_invite_token;
+
+    #[test]
+    fn invite_token_shape() {
+        let ok = format!("z8inv_{}", "a".repeat(43));
+        assert!(is_invite_token(&ok));
+        assert!(!is_invite_token(&format!("z8inv_{}", "a".repeat(42))));
+        assert!(!is_invite_token(&format!("z8inv_{}/", "a".repeat(42))));
+        assert!(!is_invite_token("../x"));
+    }
 }

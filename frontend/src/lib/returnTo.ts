@@ -1,8 +1,10 @@
 const UUID =
   "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
-const SAFE = new RegExp(`^(?:/|/flow/${UUID})$`);
+const SAFE = new RegExp(
+  `^(?:/|/flow/${UUID}|/invite/z8inv_[A-Za-z0-9_-]{43})$`,
+);
 
-/** Returns `raw` only if it is `/` or `/flow/{uuid}`; anything else is null. */
+/** Returns `raw` only if it is `/`, `/flow/{uuid}` or `/invite/{token}`; anything else is null. */
 export function safeReturnTo(raw: string | null | undefined): string | null {
   return raw && SAFE.test(raw) ? raw : null;
 }

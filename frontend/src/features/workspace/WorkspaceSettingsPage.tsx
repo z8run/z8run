@@ -6,6 +6,8 @@ import { HTTPError } from "ky";
 import { Loader2, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { InvitesSection } from "./InvitesSection";
+import { MembersSection } from "./MembersSection";
 
 export function WorkspaceSettingsPage() {
   const user = useAuthStore((s) => s.user);
@@ -100,6 +102,10 @@ export function WorkspaceSettingsPage() {
       </div>
 
       <div className="max-w-5xl mx-auto px-6 py-8">
+        {workspaceId && (
+          <MembersSection workspaceId={workspaceId} isOwner={isOwner} />
+        )}
+        {workspaceId && isOwner && <InvitesSection workspaceId={workspaceId} />}
         <h2 className="text-base font-medium text-slate-100">
           SSO group mappings
         </h2>

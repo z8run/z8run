@@ -70,6 +70,56 @@ export const GroupMappingListSchema = z.looseObject({
   mappings: z.array(GroupMappingSchema),
 });
 
+export const WorkspaceMemberSchema = z.looseObject({
+  user_id: z.string(),
+  email: z.string(),
+  username: z.string(),
+  role: WorkspaceRoleSchema,
+  source: z.enum(["manual", "oidc_group"]),
+});
+export type WorkspaceMember = z.infer<typeof WorkspaceMemberSchema>;
+
+export const WorkspaceMemberListSchema = z.looseObject({
+  members: z.array(WorkspaceMemberSchema),
+});
+
+export const InviteSchema = z.looseObject({
+  id: z.string(),
+  role: GroupMappingRoleSchema,
+  invited_email: z.string().nullable(),
+  max_uses: z.number().nullable(),
+  uses_count: z.number(),
+  expires_at: z.string(),
+  created_at: z.string(),
+  status: z.enum(["active", "expired", "revoked", "exhausted"]),
+});
+export type Invite = z.infer<typeof InviteSchema>;
+
+export const InviteListSchema = z.looseObject({
+  invites: z.array(InviteSchema),
+});
+
+/** Creation response: the only time the token and URL are available. */
+export const CreatedInviteSchema = InviteSchema.extend({
+  token: z.string(),
+  url: z.string(),
+});
+export type CreatedInvite = z.infer<typeof CreatedInviteSchema>;
+
+export const InvitePreviewSchema = z.looseObject({
+  workspace_id: z.string(),
+  workspace_name: z.string(),
+  role: GroupMappingRoleSchema,
+  expires_at: z.string(),
+  invited_email: z.string().nullable(),
+});
+export type InvitePreview = z.infer<typeof InvitePreviewSchema>;
+
+export const InviteAcceptSchema = z.looseObject({
+  workspace_id: z.string(),
+  role: GroupMappingRoleSchema,
+});
+
 // ── Flows ────────────────────────────────────────────────
 
 export const FlowSummarySchema = z.looseObject({

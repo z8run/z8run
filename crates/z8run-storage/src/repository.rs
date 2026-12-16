@@ -137,6 +137,74 @@ pub(crate) fn plan_group_memberships(
     changes
 }
 
+/// A workspace member with account details, for the members list.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WorkspaceMember {
+    pub user_id: Uuid,
+    pub email: String,
+    pub username: String,
+    pub role: WorkspaceRole,
+    pub source: MembershipSource,
+}
+
+impl serde::Serialize for MembershipSource {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+/// Input for [`WorkspaceRepository::create_workspace_invite`]. `token_hash`
+/// is the hex SHA-256 of the bearer token; the token itself is never stored.
+#[derive(Debug, Clone)]
+pub struct NewInvite {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub token_hash: String,
+    pub invited_email: Option<String>,
+    pub role: WorkspaceRole,
+    pub created_by: Uuid,
+    pub max_uses: Option<i64>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A stored invite (never carries the token or its hash).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WorkspaceInvite {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub invited_email: Option<String>,
+    pub role: WorkspaceRole,
+    pub created_by: Uuid,
+    pub max_uses: Option<i64>,
+    pub uses_count: i64,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// What an invitee may see before accepting a valid invite.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InvitePreview {
+    pub workspace_id: Uuid,
+    pub workspace_name: String,
+    pub role: WorkspaceRole,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub invited_email: Option<String>,
+}
+
+/// Result of accepting an invite. Only `Accepted` consumes a use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InviteAcceptOutcome {
+    Accepted {
+        workspace_id: Uuid,
+        role: WorkspaceRole,
+    },
+    /// Unknown, revoked, expired or exhausted.
+    Invalid,
+    EmailMismatch,
+    AlreadyMember,
+}
+
 /// Workspace and membership persistence. Callers must authorize against
 /// `get_workspace_role` (live membership); the `*_in_workspace` methods trust
 /// the `workspace_id` they are given.
@@ -215,6 +283,48 @@ pub trait WorkspaceRepository: Send + Sync {
         &self,
         workspace_id: Uuid,
     ) -> Result<(), StorageError>;
+
+    /// Lists members with account details, owners first then by username.
+    async fn list_workspace_members(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<WorkspaceMember>, StorageError>;
+
+    /// Stores a new invite. `Conflict` on a duplicate token hash.
+    async fn create_workspace_invite(
+        &self,
+        invite: NewInvite,
+    ) -> Result<WorkspaceInvite, StorageError>;
+
+    /// Lists a workspace's invites, newest first.
+    async fn list_workspace_invites(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<WorkspaceInvite>, StorageError>;
+
+    /// Revokes an invite of the workspace; `false` when unknown or already revoked.
+    async fn revoke_workspace_invite(
+        &self,
+        workspace_id: Uuid,
+        invite_id: Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+
+    /// Preview of a currently valid invite, `None` otherwise.
+    async fn get_invite_preview(
+        &self,
+        token_hash: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<InvitePreview>, StorageError>;
+
+    /// Atomically validates the invite and adds `user_id` as a `manual` member.
+    async fn accept_workspace_invite(
+        &self,
+        token_hash: &str,
+        user_id: Uuid,
+        user_email: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<InviteAcceptOutcome, StorageError>;
 }
 
 /// Repository trait for flows.
