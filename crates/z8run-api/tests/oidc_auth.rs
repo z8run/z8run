@@ -291,6 +291,7 @@ fn assert_session_cookie_flags(r: &Resp, secure: bool) {
 }
 
 /// The mock refuses what PKCE, client auth and single use require.
+#[allow(clippy::disallowed_methods)] // This test client communicates with the local OIDC mock only.
 async fn check_mock_enforces_pkce(mock: &MockOidc) {
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -484,7 +485,7 @@ async fn oidc_sign_in_scenarios() {
     let before = mock.successful_exchanges();
     let s = start(&app, &mock, "/", None).await;
     let cb = mock.approve(&s.authorize_url, &alice).await;
-    let r = callback(&app, &cb, &[s.state_cookie.clone()]).await;
+    let r = callback(&app, &cb, std::slice::from_ref(&s.state_cookie)).await;
     let alice_token = assert_signed_in(&r, "/");
     assert_session_cookie_flags(&r, false);
     assert_eq!(mock.successful_exchanges(), before + 1);
@@ -514,7 +515,7 @@ async fn oidc_sign_in_scenarios() {
 
     // --- Callback replay: second delivery of the same redirect --------------
     let exchanges = mock.successful_exchanges();
-    let replay = callback(&app, &cb, &[s.state_cookie.clone()]).await;
+    let replay = callback(&app, &cb, std::slice::from_ref(&s.state_cookie)).await;
     assert_denied(&replay, "/login?sso_error=failed");
     assert_eq!(
         mock.successful_exchanges(),
@@ -604,7 +605,7 @@ async fn oidc_sign_in_scenarios() {
             &Identity::new("sub-unlinked", "nolink@idp.example"),
         )
         .await;
-    let r = callback(&app, &cb, &[s.state_cookie.clone()]).await;
+    let r = callback(&app, &cb, std::slice::from_ref(&s.state_cookie)).await;
     assert_denied(&r, "/login?sso_error=failed");
 
     // A different signed-in browser cannot complete another user's link.
@@ -682,7 +683,7 @@ async fn oidc_sign_in_scenarios() {
     let r = callback(&app, &format!("{BASE}/auth/oidc/callback?code={code}"), &[]).await;
     assert_denied(&r, "/login?sso_error=failed");
     // None of that consumed the real attempt.
-    let r = callback(&app, &cb, &[s.state_cookie.clone()]).await;
+    let r = callback(&app, &cb, std::slice::from_ref(&s.state_cookie)).await;
     assert_signed_in(&r, "/");
     // --- Rejected ID tokens: no session --------------------------------------
     for (n, tamper) in [
@@ -746,7 +747,7 @@ async fn oidc_sign_in_scenarios() {
             "{BASE}/auth/oidc/callback?error=access_denied&state={}",
             s.state
         ),
-        &[s.state_cookie.clone()],
+        std::slice::from_ref(&s.state_cookie),
     )
     .await;
     assert_denied(&r, "/login?sso_error=denied");

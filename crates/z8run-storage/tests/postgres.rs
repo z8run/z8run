@@ -674,7 +674,7 @@ async fn migration_v6_backfill_assigns_workspaces_and_preserves_data() {
     let text = |sql: String| {
         let pool = pool.clone();
         async move {
-            sqlx::query_scalar::<_, Option<String>>(&sql)
+            sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(sql))
                 .fetch_one(&pool)
                 .await
                 .unwrap()

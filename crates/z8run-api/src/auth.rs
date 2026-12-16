@@ -332,10 +332,12 @@ pub(crate) fn request_origin_allowed(headers: &HeaderMap) -> bool {
 pub async fn origin_guard(req: Request<Body>, next: Next) -> Result<Response, ApiError> {
     let headers = req.headers();
     let mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if mutating && bearer_token(headers).is_none() && token_from_cookies(headers).is_some() {
-        if !request_origin_allowed(headers) {
-            return Err(ApiError::forbidden("Origin not allowed"));
-        }
+    if mutating
+        && bearer_token(headers).is_none()
+        && token_from_cookies(headers).is_some()
+        && !request_origin_allowed(headers)
+    {
+        return Err(ApiError::forbidden("Origin not allowed"));
     }
     Ok(next.run(req).await)
 }

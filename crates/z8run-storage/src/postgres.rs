@@ -13,6 +13,19 @@ use crate::repository::{
 };
 use crate::{conflict_or_db, oidc_username, StorageError};
 
+#[derive(sqlx::FromRow)]
+struct PgExecutionHistoryRow {
+    id: String,
+    flow_id: String,
+    trace_id: String,
+    status: String,
+    started_at: chrono::DateTime<chrono::Utc>,
+    completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    duration_ms: Option<i64>,
+    error: Option<String>,
+    node_logs: serde_json::Value,
+}
+
 /// PostgreSQL-backed storage for flows and executions.
 #[derive(Clone)]
 pub struct PgStorage {
@@ -51,36 +64,35 @@ impl PgStorage {
         let flow_id_str = flow_id.to_string();
         let limit_i64 = limit as i64;
 
-        let rows: Vec<(String, String, String, String, chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>, Option<i64>, Option<String>, serde_json::Value)> =
-            sqlx::query_as(
-                r#"
+        let rows: Vec<PgExecutionHistoryRow> = sqlx::query_as(
+            r#"
                 SELECT id, flow_id, trace_id, status, started_at, completed_at, duration_ms, error, node_logs
                 FROM executions
                 WHERE flow_id = $1
                 ORDER BY started_at DESC
                 LIMIT $2
                 "#,
-            )
-            .bind(&flow_id_str)
-            .bind(limit_i64)
-            .fetch_all(&self.pool)
-            .await?;
+        )
+        .bind(&flow_id_str)
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await?;
 
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
             let record = ExecutionRecord {
-                id: Uuid::parse_str(&row.0)
+                id: Uuid::parse_str(&row.id)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?,
-                flow_id: Uuid::parse_str(&row.1)
+                flow_id: Uuid::parse_str(&row.flow_id)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?,
-                trace_id: Uuid::parse_str(&row.2)
+                trace_id: Uuid::parse_str(&row.trace_id)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?,
-                status: row.3.clone(),
-                started_at: row.4,
-                completed_at: row.5,
-                duration_ms: row.6.map(|v| v as u64),
-                error: row.7.clone(),
-                node_logs: row.8.clone(),
+                status: row.status,
+                started_at: row.started_at,
+                completed_at: row.completed_at,
+                duration_ms: row.duration_ms.map(|v| v as u64),
+                error: row.error,
+                node_logs: row.node_logs,
             };
             records.push(record);
         }
@@ -1117,6 +1129,7 @@ type UserRow = (
     chrono::DateTime<chrono::Utc>,
 );
 
+// The projection is a compile-time constant; callers only add fixed table filters.
 const USER_COLUMNS: &str =
     "id, email, username, COALESCE(password_hash, ''), roles, created_at, updated_at";
 
@@ -1322,12 +1335,13 @@ impl UserRepository for PgStorage {
     }
 
     async fn get_user_by_id(&self, id: Uuid) -> Result<UserRecord, StorageError> {
-        let row: UserRow =
-            sqlx::query_as(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = $1"))
-                .bind(id.to_string())
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or(StorageError::UserNotFound(id.to_string()))?;
+        let row: UserRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {USER_COLUMNS} FROM users WHERE id = $1"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(StorageError::UserNotFound(id.to_string()))?;
         user_record(row)
     }
 
@@ -1340,9 +1354,9 @@ impl UserRepository for PgStorage {
     }
 
     async fn get_user_by_email(&self, email: &str) -> Result<UserRecord, StorageError> {
-        let row: UserRow = sqlx::query_as(&format!(
+        let row: UserRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS} FROM users WHERE email = $1"
-        ))
+        )))
         .bind(email)
         .fetch_optional(&self.pool)
         .await?
@@ -1351,9 +1365,9 @@ impl UserRepository for PgStorage {
     }
 
     async fn get_user_by_username(&self, username: &str) -> Result<UserRecord, StorageError> {
-        let row: UserRow = sqlx::query_as(&format!(
+        let row: UserRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS} FROM users WHERE username = $1"
-        ))
+        )))
         .bind(username)
         .fetch_optional(&self.pool)
         .await?

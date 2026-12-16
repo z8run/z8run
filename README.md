@@ -109,7 +109,7 @@ credentials stored in the vault can't be decrypted.
 
 ### From Source
 
-**Requirements:** [Rust](https://rustup.rs/) 1.91+, Node.js 22+ and `npm` (for frontend)
+**Requirements:** [Rust](https://rustup.rs/) 1.94+, Node.js 22+ and `npm` (for frontend)
 
 ```bash
 git clone https://github.com/z8run/z8run.git

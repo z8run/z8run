@@ -864,7 +864,7 @@ async fn apply_pg_v6(pool: &sqlx::PgPool) -> Result<(), StorageError> {
     tracing::info!("Applying PostgreSQL migration V6...");
 
     for stmt in &split_statements(PG_MIGRATION_V6) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *tx)
             .await
             .map_err(|e| StorageError::Migration(format!("V6 failed: {e}")))?;
@@ -915,7 +915,7 @@ async fn apply_pg_v6(pool: &sqlx::PgPool) -> Result<(), StorageError> {
     }
 
     for stmt in &split_statements(PG_MIGRATION_V6_FINALIZE) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *tx)
             .await
             .map_err(|e| StorageError::Migration(format!("V6 failed: {e}")))?;
@@ -987,7 +987,10 @@ async fn sqlite_v6_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Storag
     }
 
     for stmt in &split_statements(SQLITE_MIGRATION_V6) {
-        sqlx::query(stmt).execute(&mut *conn).await.map_err(fail)?;
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *conn)
+            .await
+            .map_err(fail)?;
     }
 
     let now = chrono::Utc::now().to_rfc3339();
@@ -1035,7 +1038,10 @@ async fn sqlite_v6_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Storag
     }
 
     for stmt in &split_statements(SQLITE_MIGRATION_V6_REBUILD) {
-        sqlx::query(stmt).execute(&mut *conn).await.map_err(fail)?;
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *conn)
+            .await
+            .map_err(fail)?;
     }
 
     let violations: Vec<sqlx::sqlite::SqliteRow> = sqlx::query("PRAGMA foreign_key_check")
@@ -1083,7 +1089,7 @@ async fn apply_pg_v7(pool: &sqlx::PgPool) -> Result<(), StorageError> {
         return Ok(());
     }
     for stmt in &split_statements(PG_MIGRATION_V7) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *tx)
             .await
             .map_err(|e| StorageError::Migration(format!("V7 failed: {e}")))?;
@@ -1151,7 +1157,10 @@ async fn sqlite_v7_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Storag
         return Ok(());
     }
     for stmt in &split_statements(SQLITE_MIGRATION_V7) {
-        sqlx::query(stmt).execute(&mut *conn).await.map_err(fail)?;
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *conn)
+            .await
+            .map_err(fail)?;
     }
     let deployments: Vec<(String, String, String, String)> =
         sqlx::query_as("SELECT flow_id, workspace_id, snapshot, deployed_at FROM flow_deployments")
@@ -1202,7 +1211,7 @@ async fn apply_pg_v8(pool: &sqlx::PgPool) -> Result<(), StorageError> {
         return Ok(());
     }
     for stmt in &split_statements(PG_MIGRATION_V8) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *tx)
             .await
             .map_err(|e| StorageError::Migration(format!("V8 failed: {e}")))?;
@@ -1242,7 +1251,7 @@ async fn sqlite_v8_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Storag
         return Ok(());
     }
     for stmt in &split_statements(SQLITE_MIGRATION_V8) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *conn)
             .await
             .map_err(|e| StorageError::Migration(format!("V8 failed: {e}")))?;
@@ -1285,7 +1294,7 @@ async fn apply_pg_v9(pool: &sqlx::PgPool) -> Result<(), StorageError> {
         )));
     }
     for stmt in &split_statements(PG_MIGRATION_V9) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *tx)
             .await
             .map_err(|e| StorageError::Migration(format!("V9 failed: {e}")))?;
@@ -1335,7 +1344,7 @@ async fn sqlite_v9_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Storag
         )));
     }
     for stmt in &split_statements(SQLITE_MIGRATION_V9) {
-        sqlx::query(stmt)
+        sqlx::query(migration_statement(stmt))
             .execute(&mut *conn)
             .await
             .map_err(|e| StorageError::Migration(format!("V9 failed: {e}")))?;
@@ -1347,6 +1356,11 @@ async fn sqlite_v9_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Storag
         .await?;
     sqlx::query("COMMIT").execute(&mut *conn).await?;
     Ok(())
+}
+
+/// Each statement is split from a compile-time migration constant, not user input.
+fn migration_statement(statement: &str) -> sqlx::AssertSqlSafe<&str> {
+    sqlx::AssertSqlSafe(statement)
 }
 
 /// Helper: split SQL into individual statements, strip comments.
@@ -1386,7 +1400,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
         tracing::info!("Applying PostgreSQL migration V1...");
 
         for stmt in &split_statements(PG_MIGRATION_V1) {
-            sqlx::query(stmt)
+            sqlx::query(migration_statement(stmt))
                 .execute(pool)
                 .await
                 .map_err(|e| StorageError::Migration(format!("Failed to execute: {}", e)))?;
@@ -1410,7 +1424,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
         tracing::info!("Applying PostgreSQL migration V2...");
 
         for stmt in &split_statements(PG_MIGRATION_V2) {
-            sqlx::query(stmt)
+            sqlx::query(migration_statement(stmt))
                 .execute(pool)
                 .await
                 .map_err(|e| StorageError::Migration(format!("Failed to execute: {}", e)))?;
@@ -1434,7 +1448,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
         tracing::info!("Applying PostgreSQL migration V3...");
 
         for stmt in &split_statements(PG_MIGRATION_V3) {
-            sqlx::query(stmt)
+            sqlx::query(migration_statement(stmt))
                 .execute(pool)
                 .await
                 .map_err(|e| StorageError::Migration(format!("Failed to execute: {}", e)))?;
@@ -1458,7 +1472,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
         tracing::info!("Applying PostgreSQL migration V4...");
 
         for stmt in &split_statements(PG_MIGRATION_V4) {
-            sqlx::query(stmt)
+            sqlx::query(migration_statement(stmt))
                 .execute(pool)
                 .await
                 .map_err(|e| StorageError::Migration(format!("Failed to execute: {}", e)))?;
@@ -1482,7 +1496,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
         tracing::info!("Applying PostgreSQL migration V5...");
 
         for stmt in &split_statements(PG_MIGRATION_V5) {
-            sqlx::query(stmt)
+            sqlx::query(migration_statement(stmt))
                 .execute(pool)
                 .await
                 .map_err(|e| StorageError::Migration(format!("Failed to execute: {}", e)))?;
@@ -1527,7 +1541,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
         tracing::info!("Applying SQLite migration V1...");
 
         for stmt in &split_statements(SQLITE_MIGRATION_V1) {
-            sqlx::query(stmt)
+            sqlx::query(migration_statement(stmt))
                 .execute(pool)
                 .await
                 .map_err(|e| StorageError::Migration(format!("Failed to execute: {}", e)))?;
@@ -1553,7 +1567,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
         tracing::info!("Applying SQLite migration V2...");
 
         for stmt in &split_statements(SQLITE_MIGRATION_V2) {
-            match sqlx::query(stmt).execute(pool).await {
+            match sqlx::query(migration_statement(stmt)).execute(pool).await {
                 Ok(_) => {}
                 Err(e) => {
                     // For SQLite, some statements like ALTER TABLE ADD COLUMN may fail
@@ -1583,7 +1597,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
         tracing::info!("Applying SQLite migration V3...");
 
         for stmt in &split_statements(SQLITE_MIGRATION_V3) {
-            sqlx::query(stmt)
+            sqlx::query(migration_statement(stmt))
                 .execute(pool)
                 .await
                 .map_err(|e| StorageError::Migration(format!("Failed to execute: {}", e)))?;
@@ -1609,7 +1623,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
         tracing::info!("Applying SQLite migration V4...");
 
         for stmt in &split_statements(SQLITE_MIGRATION_V4) {
-            sqlx::query(stmt)
+            sqlx::query(migration_statement(stmt))
                 .execute(pool)
                 .await
                 .map_err(|e| StorageError::Migration(format!("Failed to execute: {}", e)))?;
@@ -1635,7 +1649,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
         tracing::info!("Applying SQLite migration V5...");
 
         for stmt in &split_statements(SQLITE_MIGRATION_V5) {
-            sqlx::query(stmt)
+            sqlx::query(migration_statement(stmt))
                 .execute(pool)
                 .await
                 .map_err(|e| StorageError::Migration(format!("Failed to execute: {}", e)))?;

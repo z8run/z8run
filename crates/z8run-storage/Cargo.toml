@@ -3,6 +3,7 @@ name = "z8run-storage"
 description = "SQLite/PostgreSQL persistence and AES-256-GCM credential vault for z8run"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

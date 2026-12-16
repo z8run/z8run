@@ -451,7 +451,8 @@ impl DatabaseNode {
             }
         };
 
-        let mut query = sqlx::query(&self.query);
+        // SQL text is authored in node configuration; runtime values are separately bound below.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(self.query.as_str()));
         for param_path in &self.params {
             let val = json_path_lookup(&msg.payload, param_path);
             query = bind_pg_value(query, &val);
@@ -532,7 +533,7 @@ impl DatabaseNode {
             }
         };
 
-        let mut query = sqlx::query(&self.query);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(self.query.as_str()));
         for param_path in &self.params {
             let val = json_path_lookup(&msg.payload, param_path);
             query = bind_mysql_value(query, &val);
@@ -597,7 +598,7 @@ impl DatabaseNode {
             }
         };
 
-        let mut query = sqlx::query(&self.query);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(self.query.as_str()));
         for param_path in &self.params {
             let val = json_path_lookup(&msg.payload, param_path);
             query = bind_sqlite_value(query, &val);
@@ -772,9 +773,9 @@ fn mysql_row_to_json(row: &sqlx::mysql::MySqlRow) -> Value {
 // ---------- SQLite helpers ----------
 
 fn bind_sqlite_value<'q>(
-    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
     val: &Value,
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
     match val {
         Value::String(s) => query.bind(s.clone()),
         Value::Number(n) => {

@@ -153,6 +153,7 @@ pub trait FlowRepository: Send + Sync {
     ) -> Result<Option<Flow>, StorageError>;
 
     /// Links a connector account and source to a flow, then creates its first active key.
+    #[allow(clippy::too_many_arguments)]
     async fn create_integration_binding(
         &self,
         workspace_id: Uuid,
