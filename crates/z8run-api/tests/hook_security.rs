@@ -99,8 +99,11 @@ async fn test_app() -> (Router, Arc<AppState>) {
         workspaces,
         executions,
         vault,
-        "integration-test-jwt-secret".to_string(),
-        0,
+        z8run_api::state::AppStateConfig {
+            jwt_secret: "integration-test-jwt-secret".to_string(),
+            port: 0,
+            cluster: None,
+        },
     ));
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
     (build_router(Arc::clone(&state)), state)

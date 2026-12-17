@@ -23,8 +23,11 @@ async fn get(pool: &sqlx::SqlitePool, uri: &str) -> (StatusCode, Value) {
         storage.clone(),
         storage,
         vault,
-        "readiness-test-jwt-secret".to_string(),
-        0,
+        z8run_api::state::AppStateConfig {
+            jwt_secret: "readiness-test-jwt-secret".to_string(),
+            port: 0,
+            cluster: None,
+        },
     ));
     let res = build_router(state)
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())

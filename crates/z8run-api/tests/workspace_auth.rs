@@ -62,8 +62,11 @@ async fn test_app() -> (Router, Arc<AppState>, sqlx::SqlitePool) {
         storage.clone(),
         storage,
         vault,
-        JWT_SECRET.to_string(),
-        0,
+        z8run_api::state::AppStateConfig {
+            jwt_secret: JWT_SECRET.to_string(),
+            port: 0,
+            cluster: None,
+        },
     ));
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
     (build_router(Arc::clone(&state)), state, pool)

@@ -4,9 +4,11 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
-# z8run keeps engine state in memory; see docs/decisions/0003. Fixed at 1.
+# Multi-replica mode requires shared PostgreSQL; replicas must not share local data storage.
 replicaCount: 1
 
+cluster:
+  postgres: false # operator declaration; startup verifies the actual DB URL
 # Required. Existing Secret holding Z8_JWT_SECRET and Z8_VAULT_SECRET, and
 # optionally Z8_DB_URL (PostgreSQL) and Z8_OIDC_CLIENT_SECRET. Loaded with
 # envFrom so credentials never appear in values.

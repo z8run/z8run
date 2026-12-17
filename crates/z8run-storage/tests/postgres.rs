@@ -319,16 +319,23 @@ async fn execution_terminal_states_and_startup_reconciliation() {
         }
     };
 
-    let stopped = pg.record_start(flow.id, Uuid::now_v7()).await.unwrap();
-    pg.record_completion(stopped, "stopped", 5, None)
+    let owner_id = Uuid::now_v7();
+    let stopped = pg
+        .record_start(flow.id, Uuid::now_v7(), owner_id)
         .await
         .unwrap();
-    pg.record_completion(stopped, "completed", 9, None)
+    pg.record_completion(stopped, owner_id, "stopped", 5, None)
+        .await
+        .unwrap();
+    pg.record_completion(stopped, owner_id, "completed", 9, None)
         .await
         .unwrap();
     assert_eq!(status(stopped).await.0, "stopped", "terminal state sticks");
 
-    let stale = pg.record_start(flow.id, Uuid::now_v7()).await.unwrap();
+    let stale = pg
+        .record_start(flow.id, Uuid::now_v7(), owner_id)
+        .await
+        .unwrap();
     let before = chrono::Utc::now() - chrono::Duration::hours(1);
     assert_eq!(pg.interrupt_running(before, "x").await.unwrap(), 0);
     let after = chrono::Utc::now() + chrono::Duration::seconds(1);
@@ -337,6 +344,44 @@ async fn execution_terminal_states_and_startup_reconciliation() {
         status(stale).await,
         ("stopped".to_string(), Some("interrupted".to_string()))
     );
+    let expired_owner = Uuid::now_v7();
+    let live_owner = Uuid::now_v7();
+    let expired = pg
+        .record_start(flow.id, Uuid::now_v7(), expired_owner)
+        .await
+        .unwrap();
+    let live = pg
+        .record_start(flow.id, Uuid::now_v7(), live_owner)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE executions SET owner_heartbeat_at = $1 WHERE id = $2")
+        .bind(chrono::Utc::now() - chrono::Duration::hours(1))
+        .bind(expired.to_string())
+        .execute(pg.pool())
+        .await
+        .unwrap();
+    assert_eq!(pg.heartbeat_running(live_owner).await.unwrap(), 1);
+    let legacy = pg
+        .record_start(flow.id, Uuid::now_v7(), Uuid::now_v7())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE executions SET owner_id = NULL, owner_heartbeat_at = NULL WHERE id = $1")
+        .bind(legacy.to_string())
+        .execute(pg.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        pg.interrupt_stale_running(
+            chrono::Utc::now() - chrono::Duration::seconds(15),
+            "owner expired",
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(status(expired).await.0, "interrupted");
+    assert_eq!(status(legacy).await.0, "running");
+    assert_eq!(status(live).await.0, "running");
 }
 
 #[tokio::test]
@@ -359,7 +404,10 @@ async fn workspace_repository_scopes_flows_hooks_vault_and_members() {
     )
     .await
     .unwrap();
-    let run = pg.record_start(flow.id, Uuid::now_v7()).await.unwrap();
+    let run = pg
+        .record_start(flow.id, Uuid::now_v7(), Uuid::now_v7())
+        .await
+        .unwrap();
 
     // Another workspace can neither read nor change the flow, even by id.
     flow.name = "hijacked".to_string();

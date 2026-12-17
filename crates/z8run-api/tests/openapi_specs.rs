@@ -34,8 +34,11 @@ async fn test_app() -> Router {
         storage.clone(),
         storage,
         vault,
-        "openapi-specs-test-jwt-secret".to_string(),
-        0,
+        z8run_api::state::AppStateConfig {
+            jwt_secret: "openapi-specs-test-jwt-secret".to_string(),
+            port: 0,
+            cluster: None,
+        },
     ));
     build_router(state)
 }

@@ -143,8 +143,11 @@ async fn group_mapping_grants_and_revokes_access() {
         storage.clone(),
         storage,
         vault,
-        "group-mappings-test-jwt-secret".to_string(),
-        0,
+        z8run_api::state::AppStateConfig {
+            jwt_secret: "group-mappings-test-jwt-secret".to_string(),
+            port: 0,
+            cluster: None,
+        },
     ));
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
 

@@ -28,8 +28,11 @@ async fn test_app() -> Router {
         storage.clone(),
         storage,
         vault,
-        "mcp-tools-test-jwt-secret".to_string(),
-        0,
+        z8run_api::state::AppStateConfig {
+            jwt_secret: "mcp-tools-test-jwt-secret".to_string(),
+            port: 0,
+            cluster: None,
+        },
     )))
 }
 

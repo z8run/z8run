@@ -128,7 +128,7 @@ async fn still_authorized(state: &AppState, user_id: Uuid, workspace_id: Uuid) -
 }
 
 /// Converts an EngineEvent to a JSON value for the frontend.
-fn event_to_json(event: &EngineEvent) -> serde_json::Value {
+pub(crate) fn event_to_json(event: &EngineEvent) -> serde_json::Value {
     match event {
         EngineEvent::FlowStarted { flow_id, trace_id } => serde_json::json!({
             "type": "flow_started",
@@ -257,13 +257,15 @@ async fn handle_socket(
     let mut presence_rx = state.presence.subscribe();
 
     // Subscribe to engine events
-    let mut event_rx = state.engine.subscribe_events();
+    let mut event_rx = state.events.subscribe();
 
     let mut revalidate = interval(REVALIDATE_EVERY);
     revalidate.tick().await; // consume the immediate first tick
 
     // Ping interval to keep the connection alive
     let mut ping_interval = interval(Duration::from_secs(30));
+    let mut presence_heartbeat = interval(Duration::from_secs(5));
+    presence_heartbeat.tick().await;
     ping_interval.tick().await; // consume the immediate first tick
     let mut flow_in_workspace: HashMap<Uuid, bool> = HashMap::new();
     let mut joined_flows = HashSet::new();
@@ -283,6 +285,18 @@ async fn handle_socket(
                 if socket.send(Message::Ping(vec![1, 2, 3, 4].into())).await.is_err() {
                     warn!("Failed to send ping, closing WebSocket");
                     break;
+                }
+            }
+
+            _ = presence_heartbeat.tick(), if state.cluster.is_some() => {
+                if let Some(cluster) = &state.cluster {
+                    for flow_id in joined_flows.iter().copied() {
+                        match cluster.heartbeat_presence(workspace_id, flow_id, user_id, conn_id).await {
+                            Ok(Some(update)) => state.presence.publish(update),
+                            Ok(None) => {}
+                            Err(error) => warn!(%error, %flow_id, "Shared presence heartbeat failed"),
+                        }
+                    }
                 }
             }
 
@@ -321,22 +335,44 @@ async fn handle_socket(
                                     }
                                     match state.storage.get_flow_workspace(flow_id).await {
                                         Ok(flow_workspace) if flow_workspace == workspace_id => {
-                                            joined_flows.insert(flow_id);
-                                            let _ = state.presence.join(
-                                                conn_id,
-                                                flow_id,
-                                                workspace_id,
-                                                PresenceUser {
-                                                    user_id,
-                                                    username: username.clone(),
-                                                },
-                                            );
+                                            if let Some(cluster) = &state.cluster {
+                                                match cluster
+                                                    .join_presence(workspace_id, flow_id, user_id, conn_id)
+                                                    .await
+                                                {
+                                                    Ok(Some(update)) => {
+                                                        joined_flows.insert(flow_id);
+                                                        state.presence.publish(update);
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(error) => warn!(%error, %flow_id, "Shared presence join failed"),
+                                                }
+                                            } else {
+                                                joined_flows.insert(flow_id);
+                                                let _ = state.presence.join(
+                                                    conn_id,
+                                                    flow_id,
+                                                    workspace_id,
+                                                    PresenceUser {
+                                                        user_id,
+                                                        username: username.clone(),
+                                                    },
+                                                );
+                                            }
                                         }
                                         Ok(_) | Err(z8run_storage::StorageError::FlowNotFound(_)) => {}
                                         Err(error) => warn!(%error, "Presence join validation failed"),
                                     }
                                 } else if joined_flows.remove(&flow_id) {
-                                    let _ = state.presence.leave(conn_id, flow_id);
+                                    if let Some(cluster) = &state.cluster {
+                                        match cluster.leave_presence(workspace_id, flow_id, conn_id).await {
+                                            Ok(Some(update)) => state.presence.publish(update),
+                                            Ok(None) => {}
+                                            Err(error) => warn!(%error, %flow_id, "Shared presence leave failed"),
+                                        }
+                                    } else {
+                                        let _ = state.presence.leave(conn_id, flow_id);
+                                    }
                                 }
                             }
                             _ => debug!(text = %text, "Client message received"),
@@ -362,7 +398,10 @@ async fn handle_socket(
 
             update = presence_rx.recv() => {
                 match update {
-                    Ok(update) if update.workspace_id == workspace_id => {
+                    Ok(update)
+                        if update.workspace_id == workspace_id
+                            && joined_flows.contains(&update.flow_id) =>
+                    {
                         if !still_authorized(&state, user_id, workspace_id).await {
                             info!(user_id = %user_id, "WebSocket closed: membership revoked");
                             let _ = socket.send(Message::Close(None)).await;
@@ -388,10 +427,17 @@ async fn handle_socket(
             }
 
             // Engine events -> forward to client as JSON (only for flows of the workspace)
+            // Local and cross-pod events are filtered by the same workspace checks.
             event = event_rx.recv() => {
                 match event {
-                    Ok(engine_event) => {
-                        let flow_id = engine_event.flow_id();
+                    Ok(json) => {
+                        let Some(flow_id) = json
+                            .get("flow_id")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|value| Uuid::parse_str(value).ok())
+                        else {
+                            continue;
+                        };
                         if !flow_in_workspace.contains_key(&flow_id) {
                             let in_workspace = match state.storage.get_flow_workspace(flow_id).await {
                                 Ok(ws) => ws == workspace_id,
@@ -406,15 +452,11 @@ async fn handle_socket(
                         if flow_in_workspace.get(&flow_id) != Some(&true) {
                             continue;
                         }
-                        if !matches!(
-                            state.workspaces.get_workspace_role(workspace_id, user_id).await,
-                            Ok(Some(_))
-                        ) {
+                        if !still_authorized(&state, user_id, workspace_id).await {
                             info!(user_id = %user_id, "WebSocket closed: membership revoked");
                             let _ = socket.send(Message::Close(None)).await;
                             break;
                         }
-                        let json = event_to_json(&engine_event);
                         let text = serde_json::to_string(&json).unwrap_or_default();
                         if socket.send(Message::Text(text.into())).await.is_err() {
                             warn!("Failed to send event to WebSocket client");
@@ -425,9 +467,7 @@ async fn handle_socket(
                         warn!(lagged = n, "WebSocket client lagged, missed events");
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        // Broadcast sender dropped - engine was shut down.
-                        // Sleep to avoid busy-loop; ping/recv arms handle disconnect.
-                        debug!("Broadcast channel closed, waiting...");
+                        debug!("Event broadcast closed; waiting for client disconnect");
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
                 }
@@ -435,6 +475,15 @@ async fn handle_socket(
         }
     }
 
-    let _ = state.presence.leave_all(conn_id);
-    info!("WebSocket handler exiting");
+    if let Some(cluster) = &state.cluster {
+        for flow_id in joined_flows {
+            match cluster.leave_presence(workspace_id, flow_id, conn_id).await {
+                Ok(Some(update)) => state.presence.publish(update),
+                Ok(None) => {}
+                Err(error) => warn!(%error, %flow_id, "Shared presence cleanup failed"),
+            }
+        }
+    } else {
+        let _ = state.presence.leave_all(conn_id);
+    }
 }

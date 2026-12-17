@@ -12,7 +12,13 @@
       }
     },
     "imagePullSecrets": { "type": "array" },
-    "replicaCount": { "type": "integer", "minimum": 1, "maximum": 1 },
+    "replicaCount": { "type": "integer", "minimum": 1 },
+    "cluster": {
+      "type": "object",
+      "properties": {
+        "postgres": { "type": "boolean" }
+      }
+    },
     "existingSecret": { "type": "string", "minLength": 1 },
     "config": {
       "type": "object",

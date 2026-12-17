@@ -2129,23 +2129,31 @@ async fn sqlite_apply_changes(
 
 #[async_trait::async_trait]
 impl ExecutionRepository for SqliteStorage {
-    async fn record_start(&self, flow_id: Uuid, trace_id: Uuid) -> Result<Uuid, StorageError> {
+    async fn record_start(
+        &self,
+        flow_id: Uuid,
+        trace_id: Uuid,
+        owner_id: Uuid,
+    ) -> Result<Uuid, StorageError> {
         let id = Uuid::now_v7();
         let id_str = id.to_string();
         let flow_id_str = flow_id.to_string();
         let trace_id_str = trace_id.to_string();
+        let owner_id_str = owner_id.to_string();
         let started_at = chrono::Utc::now().to_rfc3339();
 
         sqlx::query(
             r#"
-            INSERT INTO executions (id, flow_id, trace_id, status, started_at, node_logs)
-            VALUES (?1, ?2, ?3, 'running', ?4, '{}')
+            INSERT INTO executions
+                (id, flow_id, trace_id, status, started_at, node_logs, owner_id, owner_heartbeat_at)
+            VALUES (?1, ?2, ?3, 'running', ?4, '{}', ?5, ?4)
             "#,
         )
         .bind(&id_str)
         .bind(&flow_id_str)
         .bind(&trace_id_str)
         .bind(&started_at)
+        .bind(&owner_id_str)
         .execute(&self.pool)
         .await?;
 
@@ -2155,11 +2163,13 @@ impl ExecutionRepository for SqliteStorage {
     async fn record_completion(
         &self,
         execution_id: Uuid,
+        owner_id: Uuid,
         status: &str,
         duration_ms: u64,
         error: Option<&str>,
     ) -> Result<(), StorageError> {
         let id_str = execution_id.to_string();
+        let owner_id_str = owner_id.to_string();
         let completed_at = chrono::Utc::now().to_rfc3339();
         let dur = duration_ms as i64;
 
@@ -2167,7 +2177,7 @@ impl ExecutionRepository for SqliteStorage {
             r#"
             UPDATE executions
             SET status = ?1, completed_at = ?2, duration_ms = ?3, error = ?4
-            WHERE id = ?5 AND status = 'running'
+            WHERE id = ?5 AND status = 'running' AND owner_id = ?6
             "#,
         )
         .bind(status)
@@ -2175,10 +2185,46 @@ impl ExecutionRepository for SqliteStorage {
         .bind(dur)
         .bind(error)
         .bind(&id_str)
+        .bind(&owner_id_str)
         .execute(&self.pool)
         .await?;
 
         Ok(())
+    }
+
+    async fn heartbeat_running(&self, owner_id: Uuid) -> Result<u64, StorageError> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let result = sqlx::query(
+            "UPDATE executions SET owner_heartbeat_at = ?1 WHERE owner_id = ?2 AND status = 'running'",
+        )
+        .bind(now)
+        .bind(owner_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    async fn interrupt_stale_running(
+        &self,
+        heartbeat_before: chrono::DateTime<chrono::Utc>,
+        reason: &str,
+    ) -> Result<u64, StorageError> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let result = sqlx::query(
+            r#"
+            UPDATE executions
+            SET status = 'interrupted', completed_at = ?1, error = ?2
+            WHERE status = 'running'
+              AND owner_id IS NOT NULL
+              AND (owner_heartbeat_at IS NULL OR julianday(owner_heartbeat_at) < julianday(?3))
+            "#,
+        )
+        .bind(&now)
+        .bind(reason)
+        .bind(heartbeat_before.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     async fn interrupt_running(
@@ -3246,20 +3292,27 @@ mod tests {
             }
         };
 
+        let owner_id = Uuid::now_v7();
         // A terminal state is not overwritten by a later event.
-        let stopped = storage.record_start(flow.id, Uuid::now_v7()).await.unwrap();
-        storage
-            .record_completion(stopped, "stopped", 5, None)
+        let stopped = storage
+            .record_start(flow.id, Uuid::now_v7(), owner_id)
             .await
             .unwrap();
         storage
-            .record_completion(stopped, "completed", 9, None)
+            .record_completion(stopped, owner_id, "stopped", 5, None)
+            .await
+            .unwrap();
+        storage
+            .record_completion(stopped, owner_id, "completed", 9, None)
             .await
             .unwrap();
         assert_eq!(status(stopped).await.0, "stopped");
 
         // Startup reconciliation closes only runs started before the cutoff.
-        let stale = storage.record_start(flow.id, Uuid::now_v7()).await.unwrap();
+        let stale = storage
+            .record_start(flow.id, Uuid::now_v7(), owner_id)
+            .await
+            .unwrap();
         assert_eq!(
             storage
                 .interrupt_running(chrono::Utc::now() - chrono::Duration::hours(1), "x")
@@ -3283,6 +3336,59 @@ mod tests {
             status(stale).await,
             ("stopped".to_string(), Some("interrupted".to_string()))
         );
+
+        let expired_owner = Uuid::now_v7();
+        let live_owner = Uuid::now_v7();
+        let expired = storage
+            .record_start(flow.id, Uuid::now_v7(), expired_owner)
+            .await
+            .unwrap();
+        let live = storage
+            .record_start(flow.id, Uuid::now_v7(), live_owner)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE executions SET owner_heartbeat_at = ?1 WHERE id = ?2")
+            .bind((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339())
+            .bind(expired.to_string())
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(storage.heartbeat_running(live_owner).await.unwrap(), 1);
+        assert_eq!(
+            storage
+                .interrupt_stale_running(
+                    chrono::Utc::now() - chrono::Duration::seconds(15),
+                    "owner expired",
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let legacy = storage
+            .record_start(flow.id, Uuid::now_v7(), Uuid::now_v7())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE executions SET owner_id = NULL, owner_heartbeat_at = NULL WHERE id = ?1",
+        )
+        .bind(legacy.to_string())
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            storage
+                .interrupt_stale_running(
+                    chrono::Utc::now() - chrono::Duration::seconds(15),
+                    "owner expired",
+                )
+                .await
+                .unwrap(),
+            0,
+            "ownerless legacy runs are preserved during rolling upgrades"
+        );
+        assert_eq!(status(legacy).await.0, "running");
+        assert_eq!(status(expired).await.0, "interrupted");
+        assert_eq!(status(live).await.0, "running");
     }
 
     // ---- V6: workspaces -------------------------------------------------
@@ -3857,7 +3963,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let run = storage.record_start(flow.id, Uuid::now_v7()).await.unwrap();
+        let run = storage
+            .record_start(flow.id, Uuid::now_v7(), Uuid::now_v7())
+            .await
+            .unwrap();
 
         // Bob, in his own workspace, can neither see nor change Alice's flow.
         flow.name = "hijacked".to_string();

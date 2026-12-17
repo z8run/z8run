@@ -5,7 +5,9 @@
 //! and WebSockets for real-time communication.
 
 pub mod auth;
+pub mod cluster;
 pub mod error;
+pub(crate) mod event_fanout;
 pub mod execution_recorder;
 pub mod flow_jobs;
 pub mod hook_limits;

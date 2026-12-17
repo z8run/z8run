@@ -291,14 +291,42 @@ fn mask_db_url(url: &str) -> String {
     format!("{}{}{}", &url[..after_scheme], masked_userinfo, &url[at..])
 }
 
-/// The storage and vault backends selected by the database URL.
+/// Storage and coordination backends selected from the database URL.
 type Backends = (
     Arc<dyn z8run_storage::repository::FlowRepository>,
     Arc<dyn z8run_storage::repository::UserRepository>,
     Arc<dyn z8run_storage::repository::WorkspaceRepository>,
     Arc<dyn z8run_storage::repository::ExecutionRepository>,
     Arc<dyn z8run_storage::credential_vault::CredentialVault>,
+    Option<Arc<z8run_api::cluster::PgClusterCoordinator>>,
 );
+
+fn cluster_mode_enabled() -> anyhow::Result<bool> {
+    match std::env::var("Z8_CLUSTER_MODE") {
+        Ok(value) if value == "true" => Ok(true),
+        Ok(value) if value == "false" => Ok(false),
+        Ok(_) => anyhow::bail!("Z8_CLUSTER_MODE must be 'true' or 'false'"),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn validate_cluster_mode(
+    enabled: bool,
+    database_url: &str,
+    local_plugins_present: bool,
+) -> anyhow::Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    if !database_url.starts_with("postgres://") && !database_url.starts_with("postgresql://") {
+        anyhow::bail!("Z8_CLUSTER_MODE requires PostgreSQL (Z8_DB_URL must be PostgreSQL)");
+    }
+    if local_plugins_present {
+        anyhow::bail!("Z8_CLUSTER_MODE requires an empty local plugins directory");
+    }
+    Ok(())
+}
 
 /// Start the z8run server.
 async fn cmd_serve(
@@ -308,6 +336,7 @@ async fn cmd_serve(
     data_dir: &str,
     open_browser: bool,
 ) -> anyhow::Result<()> {
+    let url = db_url.unwrap_or_else(|| sqlite_url(data_dir));
     println!(
         r#"
     ╔═══════════════════════════════════════╗
@@ -344,9 +373,15 @@ async fn cmd_serve(
     };
     tracing::info!(plugins = plugin_count, "Plugins scanned");
 
-    // Initialize storage (PostgreSQL or SQLite based on URL)
-    let url = db_url.unwrap_or_else(|| sqlite_url(data_dir));
-
+    let cluster_mode = cluster_mode_enabled()?;
+    let local_plugins_present = if cluster_mode {
+        std::fs::read_dir(format!("{data_dir}/plugins"))?
+            .next()
+            .is_some()
+    } else {
+        false
+    };
+    validate_cluster_mode(cluster_mode, &url, local_plugins_present)?;
     // Secrets: from the environment, or generated on first start and kept in
     // the data directory so sessions and the vault survive restarts.
     let is_production_db = url.starts_with("postgres") || url.starts_with("mysql");
@@ -386,7 +421,7 @@ async fn cmd_serve(
         }
     }
 
-    let (storage, user_storage, workspaces, executions, vault): Backends = if url
+    let (storage, user_storage, workspaces, executions, vault, cluster): Backends = if url
         .starts_with("postgres")
     {
         tracing::info!(url = %mask_db_url(&url), "Connecting to PostgreSQL");
@@ -394,6 +429,10 @@ async fn cmd_serve(
         pg.migrate().await?;
         tracing::info!("PostgreSQL ready");
         let pg_arc = Arc::new(pg);
+        let cluster = Arc::new(z8run_api::cluster::PgClusterCoordinator::new(
+            pg_arc.pool().clone(),
+            uuid::Uuid::now_v7(),
+        ));
         let vault_pg = Arc::new(z8run_storage::credential_vault::PgCredentialVault::new(
             pg_arc.pool().clone(),
             &vault_secret,
@@ -404,6 +443,7 @@ async fn cmd_serve(
             pg_arc.clone() as Arc<dyn z8run_storage::repository::WorkspaceRepository>,
             pg_arc as Arc<dyn z8run_storage::repository::ExecutionRepository>,
             vault_pg as Arc<dyn z8run_storage::credential_vault::CredentialVault>,
+            Some(cluster),
         )
     } else {
         tracing::info!(url = %mask_db_url(&url), "Connecting to SQLite");
@@ -421,26 +461,35 @@ async fn cmd_serve(
             sqlite_arc.clone() as Arc<dyn z8run_storage::repository::WorkspaceRepository>,
             sqlite_arc as Arc<dyn z8run_storage::repository::ExecutionRepository>,
             vault_sqlite as Arc<dyn z8run_storage::credential_vault::CredentialVault>,
+            None,
         )
     };
     tracing::info!("Credential vault initialized");
 
-    // Runs left "running" by a previous process (crash, restart, a dropped
-    // terminal event) can never finish now: close them so the history
-    // doesn't show them in progress forever (R-02).
-    match executions
-        .interrupt_running(
-            chrono::Utc::now(),
-            "Interrupted: the server stopped while this run was in progress",
-        )
-        .await
-    {
+    // SQLite remains single-process; PostgreSQL interrupts only leases whose
+    // owners stopped heartbeating, preserving executions on live replicas.
+    let recovery = if cluster.is_some() {
+        executions
+            .interrupt_stale_running(
+                chrono::Utc::now() - chrono::Duration::seconds(15),
+                "Interrupted: the owning server stopped while this run was in progress",
+            )
+            .await
+    } else {
+        executions
+            .interrupt_running(
+                chrono::Utc::now(),
+                "Interrupted: the server stopped while this run was in progress",
+            )
+            .await
+    };
+    match recovery {
         Ok(0) => {}
-        Ok(n) => tracing::warn!(
-            executions = n,
+        Ok(count) => tracing::warn!(
+            executions = count,
             "Closed runs interrupted by a previous shutdown"
         ),
-        Err(e) => tracing::warn!(error = %e, "Could not reconcile interrupted runs"),
+        Err(error) => tracing::warn!(%error, "Could not reconcile interrupted runs"),
     }
 
     // Create application state
@@ -450,8 +499,11 @@ async fn cmd_serve(
         workspaces,
         executions,
         vault,
-        jwt_secret,
-        port,
+        z8run_api::state::AppStateConfig {
+            jwt_secret,
+            port,
+            cluster,
+        },
     );
     let app_state = match oidc_provider {
         Some(provider) => app_state.with_oidc(provider),
@@ -711,5 +763,15 @@ mod tests {
         assert!(is_weak_secret("change-me-in-production"));
         assert!(is_weak_secret("short"));
         assert!(!is_weak_secret("a-sufficiently-long-strong-secret-value"));
+    }
+
+    #[test]
+    fn cluster_mode_requires_postgres_and_empty_plugins() {
+        assert!(validate_cluster_mode(false, "sqlite://local.db", true).is_ok());
+        assert!(validate_cluster_mode(true, "postgres://db/z8run", false).is_ok());
+        assert!(validate_cluster_mode(true, "postgresql://db/z8run", false).is_ok());
+        assert!(validate_cluster_mode(true, "sqlite://local.db", false).is_err());
+        assert!(validate_cluster_mode(true, "postgresql+mysql://db/z8run", false).is_err());
+        assert!(validate_cluster_mode(true, "postgres://db/z8run", true).is_err());
     }
 }

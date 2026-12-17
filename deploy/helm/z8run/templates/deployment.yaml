@@ -1,6 +1,19 @@
+{{- if gt (int .Values.replicaCount) 1 }}
+{{- if not .Values.cluster.postgres }}
+{{- fail "replicaCount > 1 requires cluster.postgres=true" }}
+{{- end }}
+{{- if .Values.persistence.enabled }}
+{{- fail "replicaCount > 1 requires persistence.enabled=false" }}
+{{- end }}
+{{- end }}
 {{- if .Values.oidc.enabled }}
 {{- if not (and .Values.config.publicBaseUrl .Values.oidc.issuer .Values.oidc.clientId) }}
 {{- fail "oidc.enabled requires config.publicBaseUrl, oidc.issuer and oidc.clientId" }}
+{{- end }}
+{{- end }}
+{{- range .Values.extraEnv }}
+{{- if and (kindIs "map" .) (eq (get . "name") "Z8_CLUSTER_MODE") }}
+{{- fail "Z8_CLUSTER_MODE is managed by replicaCount" }}
 {{- end }}
 {{- end }}
 apiVersion: apps/v1
@@ -11,9 +24,9 @@ metadata:
     {{- include "z8run.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
-  # In-memory engine state assumes one process per database (ADR 0003).
+  # In-memory engine state requires PostgreSQL for multi-replica deployments.
   strategy:
-    type: Recreate
+    type: {{ if gt (int .Values.replicaCount) 1 }}RollingUpdate{{ else }}Recreate{{ end }}
   selector:
     matchLabels:
       {{- include "z8run.selectorLabels" . | nindent 6 }}
@@ -104,6 +117,8 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+            - name: Z8_CLUSTER_MODE
+              value: {{ if gt (int .Values.replicaCount) 1 }}"true"{{ else }}"false"{{ end }}
           startupProbe:
             httpGet:
               path: /api/v1/health

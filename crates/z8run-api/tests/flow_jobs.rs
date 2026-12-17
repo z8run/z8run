@@ -37,8 +37,11 @@ async fn test_app() -> (Router, sqlx::SqlitePool) {
         storage.clone(),
         storage,
         vault,
-        "flow-job-test-jwt-secret".to_string(),
-        0,
+        z8run_api::state::AppStateConfig {
+            jwt_secret: "flow-job-test-jwt-secret".to_string(),
+            port: 0,
+            cluster: None,
+        },
     ));
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
     (build_router(state), pool)

@@ -37,4 +37,5 @@ dotenvy = { workspace = true }
 rand = { workspace = true }
 chrono = { workspace = true }
 sqlx = { workspace = true }
+uuid = { workspace = true }
 

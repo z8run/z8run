@@ -23,7 +23,7 @@ const STATUS_BADGE: Record<string, string> = {
   running: "bg-blue-900/50 text-blue-400",
   completed: "bg-green-900/50 text-green-400",
   error: "bg-red-900/50 text-red-400",
-  stopped: "bg-amber-900/50 text-amber-400",
+  interrupted: "bg-rose-900/50 text-rose-300",
 };
 
 function statusBadgeClass(status: string): string {

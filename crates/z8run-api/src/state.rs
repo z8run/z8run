@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{broadcast, RwLock};
 use z8run_core::engine::FlowEngine;
 use z8run_core::nodes::http_out::{self, WebhookResponders};
 use z8run_storage::credential_vault::CredentialVault;
@@ -32,6 +32,10 @@ pub struct AppState {
     pub oidc: Option<Arc<crate::oidc::OidcProvider>>,
     /// Per-process, advisory editor presence. It is never an authorization source.
     pub(crate) presence: crate::presence::PresenceHub,
+    /// Shared PostgreSQL coordination, absent for single-process SQLite.
+    pub(crate) cluster: Option<Arc<crate::cluster::PgClusterCoordinator>>,
+    /// Local plus cross-pod engine events delivered to WebSocket connections.
+    pub(crate) events: broadcast::Sender<serde_json::Value>,
     /// Hook response channels keyed by trace_id.
     pub webhook_responders: WebhookResponders,
     /// Body, concurrency and time limits for public hooks (A-06).
@@ -42,6 +46,12 @@ pub struct AppState {
     connectors: std::sync::RwLock<Vec<crate::integrations::ConnectorSpec>>,
 }
 
+pub struct AppStateConfig {
+    pub jwt_secret: String,
+    pub port: u16,
+    pub cluster: Option<Arc<crate::cluster::PgClusterCoordinator>>,
+}
+
 impl AppState {
     pub fn new(
         storage: Arc<dyn FlowRepository>,
@@ -49,20 +59,40 @@ impl AppState {
         workspaces: Arc<dyn WorkspaceRepository>,
         executions: Arc<dyn ExecutionRepository>,
         vault: Arc<dyn CredentialVault>,
-        jwt_secret: String,
-        port: u16,
+        config: AppStateConfig,
     ) -> Self {
+        let AppStateConfig {
+            jwt_secret,
+            port,
+            cluster,
+        } = config;
         let responders: WebhookResponders = Arc::new(RwLock::new(HashMap::new()));
-        // Initialize the global responder map so http-out nodes can access it
         http_out::init_webhook_responders(Arc::clone(&responders));
 
         let engine = FlowEngine::new();
+        let instance_id = cluster
+            .as_ref()
+            .map(|cluster| cluster.instance_id())
+            .unwrap_or_else(uuid::Uuid::now_v7);
+        let presence = crate::presence::PresenceHub::new();
+        let (events, _) = broadcast::channel(1024);
 
-        // Persist execution history: a background task subscribes to engine
-        // events and records each run's start/completion (FUNC-008). It covers
-        // every trigger source (API and hooks) since all execution flows
-        // through the same event stream.
-        crate::execution_recorder::spawn(engine.subscribe_events(), Arc::clone(&executions));
+        crate::execution_recorder::spawn(
+            engine.subscribe_events(),
+            Arc::clone(&executions),
+            instance_id,
+        );
+
+        if cluster.is_some() {
+            crate::execution_recorder::spawn_stale_reaper(Arc::clone(&executions));
+        }
+        crate::event_fanout::spawn(
+            engine.subscribe_events(),
+            events.clone(),
+            presence.publisher(),
+            cluster.clone(),
+            instance_id,
+        );
 
         Self {
             engine,
@@ -74,7 +104,9 @@ impl AppState {
             jwt_secret,
             port,
             oidc: None,
-            presence: crate::presence::PresenceHub::new(),
+            presence,
+            cluster,
+            events,
             webhook_responders: responders,
             hook_limits: crate::hook_limits::HookLimits::from_env(),
             connectors: std::sync::RwLock::new(Vec::new()),

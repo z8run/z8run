@@ -2043,21 +2043,25 @@ async fn pg_apply_changes(
 
 #[async_trait::async_trait]
 impl ExecutionRepository for PgStorage {
-    async fn record_start(&self, flow_id: Uuid, trace_id: Uuid) -> Result<Uuid, StorageError> {
+    async fn record_start(
+        &self,
+        flow_id: Uuid,
+        trace_id: Uuid,
+        owner_id: Uuid,
+    ) -> Result<Uuid, StorageError> {
         let id = Uuid::now_v7();
-        let id_str = id.to_string();
-        let flow_id_str = flow_id.to_string();
-        let trace_id_str = trace_id.to_string();
 
         sqlx::query(
             r#"
-            INSERT INTO executions (id, flow_id, trace_id, status, started_at, node_logs)
-            VALUES ($1, $2, $3, 'running', NOW(), '{}')
+            INSERT INTO executions
+                (id, flow_id, trace_id, status, started_at, node_logs, owner_id, owner_heartbeat_at)
+            VALUES ($1, $2, $3, 'running', NOW(), '{}', $4, NOW())
             "#,
         )
-        .bind(&id_str)
-        .bind(&flow_id_str)
-        .bind(&trace_id_str)
+        .bind(id.to_string())
+        .bind(flow_id.to_string())
+        .bind(trace_id.to_string())
+        .bind(owner_id.to_string())
         .execute(&self.pool)
         .await?;
 
@@ -2067,28 +2071,60 @@ impl ExecutionRepository for PgStorage {
     async fn record_completion(
         &self,
         execution_id: Uuid,
+        owner_id: Uuid,
         status: &str,
         duration_ms: u64,
         error: Option<&str>,
     ) -> Result<(), StorageError> {
-        let id_str = execution_id.to_string();
         let dur = duration_ms as i64;
 
         sqlx::query(
             r#"
             UPDATE executions
             SET status = $1, completed_at = NOW(), duration_ms = $2, error = $3
-            WHERE id = $4 AND status = 'running'
+            WHERE id = $4 AND status = 'running' AND owner_id = $5
             "#,
         )
         .bind(status)
         .bind(dur)
         .bind(error)
-        .bind(&id_str)
+        .bind(execution_id.to_string())
+        .bind(owner_id.to_string())
         .execute(&self.pool)
         .await?;
 
         Ok(())
+    }
+
+    async fn heartbeat_running(&self, owner_id: Uuid) -> Result<u64, StorageError> {
+        let result = sqlx::query(
+            "UPDATE executions SET owner_heartbeat_at = NOW() WHERE owner_id = $1 AND status = 'running'",
+        )
+        .bind(owner_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    async fn interrupt_stale_running(
+        &self,
+        heartbeat_before: chrono::DateTime<chrono::Utc>,
+        reason: &str,
+    ) -> Result<u64, StorageError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE executions
+            SET status = 'interrupted', completed_at = NOW(), error = $1
+            WHERE status = 'running'
+              AND owner_id IS NOT NULL
+              AND (owner_heartbeat_at IS NULL OR owner_heartbeat_at < $2)
+            "#,
+        )
+        .bind(reason)
+        .bind(heartbeat_before)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     async fn interrupt_running(

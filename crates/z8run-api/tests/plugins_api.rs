@@ -30,8 +30,11 @@ async fn test_app() -> (Router, Arc<AppState>) {
         storage.clone(),
         storage,
         vault,
-        "plugins-api-test-jwt-secret".to_string(),
-        0,
+        z8run_api::state::AppStateConfig {
+            jwt_secret: "plugins-api-test-jwt-secret".to_string(),
+            port: 0,
+            cluster: None,
+        },
     ));
     (build_router(Arc::clone(&state)), state)
 }

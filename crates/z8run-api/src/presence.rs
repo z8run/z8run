@@ -44,6 +44,14 @@ impl PresenceHub {
         self.tx.subscribe()
     }
 
+    pub(crate) fn publisher(&self) -> broadcast::Sender<PresenceUpdate> {
+        self.tx.clone()
+    }
+
+    pub(crate) fn publish(&self, update: PresenceUpdate) {
+        let _ = self.tx.send(update);
+    }
+
     pub(crate) fn join(
         &self,
         conn_id: Uuid,

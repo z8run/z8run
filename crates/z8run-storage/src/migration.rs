@@ -1841,6 +1841,131 @@ CREATE TABLE flow_schedules (
 CREATE INDEX idx_flow_schedules_due ON flow_schedules(next_fire_at);
 "#;
 
+/// PostgreSQL V16: execution ownership and cluster coordination leases.
+pub const PG_MIGRATION_V16: &str = r#"
+ALTER TABLE executions ADD COLUMN owner_id TEXT;
+ALTER TABLE executions ADD COLUMN owner_heartbeat_at TIMESTAMPTZ;
+CREATE INDEX idx_executions_owner_live ON executions(owner_id, owner_heartbeat_at) WHERE status = 'running';
+
+CREATE TABLE hook_slots (
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    trace_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    lease_until TIMESTAMPTZ NOT NULL,
+    cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (flow_id, trace_id)
+);
+CREATE INDEX idx_hook_slots_active ON hook_slots(flow_id, lease_until);
+
+CREATE TABLE workspace_presence (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    connection_id TEXT NOT NULL,
+    heartbeat_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (workspace_id, flow_id, connection_id)
+);
+CREATE INDEX idx_workspace_presence_live ON workspace_presence(workspace_id, flow_id, heartbeat_at);
+CREATE INDEX idx_workspace_presence_expiry ON workspace_presence(heartbeat_at);
+"#;
+
+/// SQLite V16: execution ownership and cluster coordination leases.
+pub const SQLITE_MIGRATION_V16: &str = r#"
+ALTER TABLE executions ADD COLUMN owner_id TEXT;
+ALTER TABLE executions ADD COLUMN owner_heartbeat_at TEXT;
+CREATE INDEX idx_executions_owner_live ON executions(owner_id, owner_heartbeat_at) WHERE status = 'running';
+
+CREATE TABLE hook_slots (
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    trace_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    lease_until TEXT NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (flow_id, trace_id)
+);
+CREATE INDEX idx_hook_slots_active ON hook_slots(flow_id, lease_until);
+
+CREATE TABLE workspace_presence (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    connection_id TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, flow_id, connection_id)
+);
+CREATE INDEX idx_workspace_presence_live ON workspace_presence(workspace_id, flow_id, heartbeat_at);
+CREATE INDEX idx_workspace_presence_expiry ON workspace_presence(heartbeat_at);
+"#;
+
+const PG_V16_LOCK: i64 = 0x7a38_7275_6e10;
+
+async fn apply_pg_v16(pool: &sqlx::PgPool) -> Result<(), StorageError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(PG_V16_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let applied: Option<(i32,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 16")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if applied.is_some() {
+        tx.rollback().await?;
+        return Ok(());
+    }
+    for stmt in &split_statements(PG_MIGRATION_V16) {
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StorageError::Migration(format!("V16 failed: {e}")))?;
+    }
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (16, NOW())")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn apply_sqlite_v16(pool: &sqlx::SqlitePool) -> Result<(), StorageError> {
+    let mut conn = pool.acquire().await?;
+    let applied: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 16")
+            .fetch_optional(&mut *conn)
+            .await?;
+    if applied.is_some() {
+        return Ok(());
+    }
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let outcome: Result<(), StorageError> = async {
+        let applied: Option<(i64,)> =
+            sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 16")
+                .fetch_optional(&mut *conn)
+                .await?;
+        if applied.is_some() {
+            sqlx::query("ROLLBACK").execute(&mut *conn).await?;
+            return Ok(());
+        }
+        for stmt in &split_statements(SQLITE_MIGRATION_V16) {
+            sqlx::query(migration_statement(stmt))
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| StorageError::Migration(format!("V16 failed: {e}")))?;
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (16, ?1)")
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("COMMIT").execute(&mut *conn).await?;
+        Ok(())
+    }
+    .await;
+    if outcome.is_err() && sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+        conn.close_on_drop();
+    }
+    outcome
+}
+
 /// Advisory lock serializing PostgreSQL V15 migration application.
 const PG_V15_LOCK: i64 = 0x7a38_7275_6e3f;
 
@@ -2167,6 +2292,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
     apply_pg_v13(pool).await?;
     apply_pg_v14(pool).await?;
     apply_pg_v15(pool).await?;
+    apply_pg_v16(pool).await?;
 
     Ok(())
 }
@@ -2328,6 +2454,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
     apply_sqlite_v13(pool).await?;
     apply_sqlite_v14(pool).await?;
     apply_sqlite_v15(pool).await?;
+    apply_sqlite_v16(pool).await?;
 
     Ok(())
 }
@@ -2349,7 +2476,7 @@ mod integration_schema_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
 
         for table in [
             "integration_accounts",
@@ -2361,6 +2488,8 @@ mod integration_schema_tests {
             "workspace_openapi_specs",
             "flow_jobs",
             "flow_schedules",
+            "hook_slots",
+            "workspace_presence",
         ] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",

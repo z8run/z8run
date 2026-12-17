@@ -1567,8 +1567,6 @@ async fn stop_flow(
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ctx.require_editor()?;
-    // Only the workspace's editors may stop a flow (A-02): another workspace's
-    // id 404s exactly like a missing flow, so it can't be probed.
     state
         .storage
         .get_flow_in_workspace(ctx.workspace_id, id)
@@ -1580,7 +1578,17 @@ async fn stop_flow(
         .stop_flow_jobs_in_workspace(ctx.workspace_id, id, chrono::Utc::now())
         .await
         .map_err(ApiError::from)?;
-    state.engine.stop(id).await.map_err(ApiError::from)?;
+    let local_stop = state.engine.stop(id).await;
+    let remote_stop = if let Some(cluster) = &state.cluster {
+        cluster.request_hook_cancellation(id).await.map(|_| ())
+    } else {
+        Ok(())
+    };
+    local_stop.map_err(ApiError::from)?;
+    remote_stop.map_err(|error| {
+        warn!(%error, %id, "Could not persist cancellation for remote hook executions");
+        ApiError::internal("Failed to cancel remote hook executions")
+    })?;
 
     state.hook_limits.release(id);
     Ok(Json(serde_json::json!({
@@ -1886,106 +1894,146 @@ async fn hook_handler(
         return rejection;
     }
 
-    // Bound concurrent executions per flow (A-06). The slot is held until this
-    // handler returns; by then the execution has finished or been cancelled.
-    let Some(_slot) = state.hook_limits.try_acquire(flow_id) else {
-        warn!(flow_id = %flow_id, "Hook rejected: flow at its concurrent execution limit");
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({"error": "Too many concurrent executions for this flow"})),
-        );
-    };
-
-    // Build executable flow (vault refs resolved in the flow's workspace)
-    let (mut exec_flow, id_map) = match canvas_to_flow(
-        &snapshot,
-        workspace_id,
-        state.vault.as_ref(),
-        &state.plugin_nodes(),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(
-                    serde_json::json!({"error": format!("Failed to compile flow: {}", e.message)}),
-                ),
-            );
-        }
-    };
-
-    // Execute only the matched trigger's branch (A-01): other roots, including
-    // other triggers with different auth policies, must not fire.
-    let Some(&trigger_id) = id_map.get(&hook.node_id) else {
-        error!(flow_id = %flow_id, node_id = %hook.node_id, "Trigger node not compiled");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "Deployed trigger not found"})),
-        );
-    };
-    restrict_to_trigger(&mut exec_flow, trigger_id);
-
-    // Parse body as JSON (or wrap raw string)
-    let body_json: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|_| {
-        if body.is_empty() {
-            serde_json::json!(null)
-        } else {
-            serde_json::json!(body)
-        }
-    });
-
-    // Convert headers to JSON map
-    let headers_json: serde_json::Map<String, serde_json::Value> = headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|v| (name.to_string(), serde_json::Value::String(v.to_string())))
-        })
-        .collect();
-
-    // Convert query params to JSON
-    let query_json: serde_json::Value =
-        serde_json::to_value(&query_params).unwrap_or(serde_json::json!({}));
-
-    // Create the trigger message with real HTTP data
+    // Trigger authentication precedes capacity reservation so illegal requests
+    // never consume local or shared slots.
     let trace_id = Uuid::now_v7();
-    let trigger_payload = serde_json::json!({
-        "method": method_str,
-        "path": sub_path,
-        "headers": headers_json,
-        "query": query_json,
-        "body": body_json,
-    });
-
-    let trigger_msg = FlowMessage::new(Uuid::nil(), "hook", trigger_payload, trace_id);
-
-    // Create oneshot channel for the response
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    state.webhook_responders.write().await.insert(trace_id, tx);
-
-    // Execute the flow with the trigger message
-    match state
-        .engine
-        .execute_with_trigger(exec_flow, Some(trigger_msg))
-        .await
-    {
-        Ok(_) => {}
-        Err(e) => {
-            state.webhook_responders.write().await.remove(&trace_id);
-            error!(error = %e, "Failed to execute flow");
+    let lease_seconds = state
+        .hook_limits
+        .timeout
+        .as_secs()
+        .saturating_add(15)
+        .max(15);
+    let _local_slot = if state.cluster.is_none() {
+        let Some(slot) = state.hook_limits.try_acquire(flow_id) else {
+            warn!(flow_id = %flow_id, "Hook rejected: flow at its concurrent execution limit");
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("Flow execution failed: {}", e)})),
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({"error": "Too many concurrent executions for this flow"})),
             );
+        };
+        Some(slot)
+    } else {
+        None
+    };
+    if let Some(cluster) = &state.cluster {
+        match cluster
+            .acquire_hook_slot(crate::cluster::HookSlotRequest {
+                workspace_id,
+                flow_id,
+                trace_id,
+                method: &method_str,
+                path: &sub_path,
+                node_id: &hook.node_id,
+                max_concurrency: state.hook_limits.max_concurrency,
+                lease_seconds,
+            })
+            .await
+        {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => {
+                warn!(flow_id = %flow_id, "Hook rejected: flow at its global concurrent execution limit");
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(
+                        serde_json::json!({"error": "Too many concurrent executions for this flow"}),
+                    ),
+                );
+            }
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "Flow is not deployed"})),
+                );
+            }
+            Err(error) => {
+                error!(%error, %flow_id, "Could not reserve a global hook slot");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({"error": "Hook capacity is unavailable"})),
+                );
+            }
         }
     }
 
-    // Wait for the response from http-out (with timeout)
-    await_flow_response(flow_id, trace_id, rx, &state).await
+    let response = async {
+        // Build executable flow (vault refs resolved in the flow's workspace).
+        let (mut exec_flow, id_map) = match canvas_to_flow(
+            &snapshot,
+            workspace_id,
+            state.vault.as_ref(),
+            &state.plugin_nodes(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": format!("Failed to compile flow: {}", error.message)})),
+                );
+            }
+        };
+
+        let Some(&trigger_id) = id_map.get(&hook.node_id) else {
+            error!(flow_id = %flow_id, node_id = %hook.node_id, "Trigger node not compiled");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Deployed trigger not found"})),
+            );
+        };
+        restrict_to_trigger(&mut exec_flow, trigger_id);
+
+        let body_json: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|_| {
+            if body.is_empty() {
+                serde_json::json!(null)
+            } else {
+                serde_json::json!(body)
+            }
+        });
+        let headers_json: serde_json::Map<String, serde_json::Value> = headers
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.to_string(), serde_json::Value::String(value.to_string())))
+            })
+            .collect();
+        let query_json = serde_json::to_value(&query_params).unwrap_or(serde_json::json!({}));
+        let trigger_payload = serde_json::json!({
+            "method": method_str,
+            "path": sub_path,
+            "headers": headers_json,
+            "query": query_json,
+            "body": body_json,
+        });
+        let trigger_msg = FlowMessage::new(Uuid::nil(), "hook", trigger_payload, trace_id);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.webhook_responders.write().await.insert(trace_id, tx);
+
+        if let Err(error) = state
+            .engine
+            .execute_with_trigger(exec_flow, Some(trigger_msg))
+            .await
+        {
+            state.webhook_responders.write().await.remove(&trace_id);
+            error!(%error, "Failed to execute flow");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": format!("Flow execution failed: {error}")})),
+            );
+        }
+
+        await_flow_response(flow_id, trace_id, rx, &state, lease_seconds).await
+    }
+    .await;
+
+    if let Some(cluster) = &state.cluster {
+        if let Err(error) = cluster.release_hook_slot(flow_id, trace_id).await {
+            warn!(%error, %flow_id, "Could not release global hook slot; it will expire");
+        }
+    }
+    response
 }
 
 /// Shared logic: waits for the oneshot response from http-out node.
@@ -1998,41 +2046,71 @@ async fn hook_handler(
 async fn await_flow_response(
     flow_id: Uuid,
     trace_id: Uuid,
-    rx: tokio::sync::oneshot::Receiver<z8run_core::nodes::http_out::WebhookResponse>,
+    mut rx: tokio::sync::oneshot::Receiver<z8run_core::nodes::http_out::WebhookResponse>,
     state: &Arc<AppState>,
+    lease_seconds: u64,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let timeout = state.hook_limits.timeout;
-    match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok(response)) => {
-            info!(
-                flow_id = %flow_id,
-                status = response.status,
-                "Flow response sent"
-            );
-            let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK);
-            (status, Json(response.body))
-        }
-        Ok(Err(_)) => {
-            warn!(flow_id = %flow_id, "Response channel dropped");
-            state.webhook_responders.write().await.remove(&trace_id);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "Flow completed without sending a response"})),
-            )
-        }
-        Err(_) => {
-            // The caller is gone: stop the execution instead of letting it keep
-            // spending CPU, network and third-party quota (A-06).
-            let cancelled = state.engine.cancel_execution(trace_id).await;
-            warn!(flow_id = %flow_id, timeout_secs = timeout.as_secs(), cancelled,
-                "Hook timed out; execution cancelled");
-            state.webhook_responders.write().await.remove(&trace_id);
-            (
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(serde_json::json!({
-                    "error": format!("Flow execution timed out ({}s)", timeout.as_secs())
-                })),
-            )
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(2));
+    heartbeat.tick().await;
+
+    loop {
+        tokio::select! {
+            response = &mut rx => {
+                match response {
+                    Ok(response) => {
+                        info!(flow_id = %flow_id, status = response.status, "Flow response sent");
+                        let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK);
+                        return (status, Json(response.body));
+                    }
+                    Err(_) => {
+                        warn!(flow_id = %flow_id, "Response channel dropped");
+                        state.webhook_responders.write().await.remove(&trace_id);
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({"error": "Flow completed without sending a response"})),
+                        );
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let cancelled = state.engine.cancel_execution(trace_id).await;
+                warn!(flow_id = %flow_id, timeout_secs = timeout.as_secs(), cancelled,
+                    "Hook timed out; execution cancelled");
+                state.webhook_responders.write().await.remove(&trace_id);
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(serde_json::json!({
+                        "error": format!("Flow execution timed out ({}s)", timeout.as_secs())
+                    })),
+                );
+            }
+            _ = heartbeat.tick(), if state.cluster.is_some() => {
+                if let Some(cluster) = &state.cluster {
+                    match cluster.renew_hook_slot(flow_id, trace_id, lease_seconds).await {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            let cancelled = state.engine.cancel_execution(trace_id).await;
+                            warn!(flow_id = %flow_id, cancelled, "Remote stop or lost hook lease cancelled execution");
+                            state.webhook_responders.write().await.remove(&trace_id);
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(serde_json::json!({"error": "Flow execution was stopped"})),
+                            );
+                        }
+                        Err(error) => {
+                            warn!(%error, %flow_id, "Could not renew global hook slot");
+                            state.engine.cancel_execution(trace_id).await;
+                            state.webhook_responders.write().await.remove(&trace_id);
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({"error": "Hook capacity is unavailable"})),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

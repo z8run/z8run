@@ -53,8 +53,11 @@ async fn test_app() -> (Router, sqlx::SqlitePool, Arc<AppState>) {
         storage.clone(),
         storage,
         vault,
-        JWT_SECRET.to_string(),
-        0,
+        z8run_api::state::AppStateConfig {
+            jwt_secret: JWT_SECRET.to_string(),
+            port: 0,
+            cluster: None,
+        },
     ));
     let connector = z8run_runtime::PluginManifest::from_toml(
         r#"

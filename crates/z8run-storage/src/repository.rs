@@ -927,25 +927,38 @@ pub struct ExecutionRecord {
 /// Repository trait for execution history.
 #[async_trait::async_trait]
 pub trait ExecutionRepository: Send + Sync {
-    /// Records the start of an execution.
-    async fn record_start(&self, flow_id: Uuid, trace_id: Uuid) -> Result<Uuid, StorageError>;
+    /// Records the start of an execution and the process holding its lease.
+    async fn record_start(
+        &self,
+        flow_id: Uuid,
+        trace_id: Uuid,
+        owner_id: Uuid,
+    ) -> Result<Uuid, StorageError>;
 
     /// Records the end of an execution (`completed`, `error` or `stopped`).
-    /// Only a `running` execution is updated, so a late or duplicate event
-    /// can't overwrite a terminal state.
+    /// Only the owning process can update a running execution.
     async fn record_completion(
         &self,
         execution_id: Uuid,
+        owner_id: Uuid,
         status: &str,
         duration_ms: u64,
         error: Option<&str>,
     ) -> Result<(), StorageError>;
 
-    /// Marks executions still `running` that started before `started_before`
-    /// as `stopped` with `reason`, returning how many were updated. Called at
-    /// startup: those runs belonged to a previous process (crash, restart,
-    /// or a dropped terminal event). Assumes one z8run process per database,
-    /// which the in-memory engine and hook state already require.
+    /// Refreshes the heartbeat for this process's running executions.
+    async fn heartbeat_running(&self, owner_id: Uuid) -> Result<u64, StorageError>;
+
+    /// Marks only executions with a recorded owner and a missing or expired
+    /// owner heartbeat as interrupted.
+    async fn interrupt_stale_running(
+        &self,
+        heartbeat_before: chrono::DateTime<chrono::Utc>,
+        reason: &str,
+    ) -> Result<u64, StorageError>;
+
+    /// Marks running executions started before `started_before` as stopped.
+    /// Used only by SQLite, whose engine state is single-process.
     async fn interrupt_running(
         &self,
         started_before: chrono::DateTime<chrono::Utc>,
