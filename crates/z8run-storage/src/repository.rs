@@ -459,6 +459,16 @@ pub trait FlowRepository: Send + Sync {
         snapshot: &Flow,
         routes: &[HookRoute],
     ) -> Result<Uuid, StorageError>;
+    /// Deploys a snapshot and atomically replaces its scheduled triggers.
+    async fn deploy_flow_with_schedules_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+        deployed_by: Option<Uuid>,
+        snapshot: &Flow,
+        routes: &[HookRoute],
+        schedules: &[FlowSchedule],
+    ) -> Result<Uuid, StorageError>;
     /// Returns an immutable revision snapshot only when flow and revision belong to the workspace.
     async fn get_deployment_revision_in_workspace(
         &self,
@@ -568,6 +578,72 @@ pub trait FlowRepository: Send + Sync {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64, StorageError>;
 
+    /// Atomically retires the active deployment and enqueues a manual job with its unresolved snapshot.
+    async fn enqueue_flow_job(&self, job: NewFlowJob) -> Result<(), StorageError>;
+    /// Atomically claims one queued flow job.
+    async fn claim_flow_job(
+        &self,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<FlowJobClaim>, StorageError>;
+    /// Extends a job lease only while the worker owns a live lease.
+    async fn refresh_flow_job_lease(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+    /// Reports whether a running job has a stop request.
+    async fn flow_job_cancel_requested(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+    ) -> Result<bool, StorageError>;
+    /// Finalizes a job while its owner still holds a live lease.
+    async fn complete_flow_job(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        status: FlowJobState,
+        finished_at: chrono::DateTime<chrono::Utc>,
+        error: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+    /// Marks expired running jobs indeterminate; never retries unknown effects.
+    async fn recover_expired_flow_jobs(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StorageError>;
+    /// Stops queued jobs, requests cancellation for running jobs, and undeploys atomically.
+    async fn stop_flow_jobs_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+        finished_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StorageError>;
+    /// Returns the backend clock used to schedule due work.
+    async fn flow_scheduler_now(&self) -> Result<chrono::DateTime<chrono::Utc>, StorageError>;
+    /// Lists due schedules using database time.
+    async fn due_flow_schedules(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<FlowSchedule>, StorageError>;
+    /// Moves an overdue occurrence to the next future time without replaying missed work.
+    async fn skip_missed_flow_schedule(
+        &self,
+        schedule: &FlowSchedule,
+        next_fire_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+    /// Advances one schedule occurrence and inserts its job in one transaction.
+    async fn enqueue_scheduled_flow_job(
+        &self,
+        schedule: &FlowSchedule,
+        expected_fire_at: chrono::DateTime<chrono::Utc>,
+        next_fire_at: chrono::DateTime<chrono::Utc>,
+        job: NewFlowJob,
+    ) -> Result<bool, StorageError>;
     /// Run status (no event body) for a run of the workspace.
     async fn integration_run_status_in_workspace(
         &self,
@@ -600,6 +676,79 @@ pub trait FlowRepository: Send + Sync {
     ) -> Result<(), StorageError>;
 }
 
+/// A new durable flow execution. Snapshots must contain vault references, never resolved values.
+#[derive(Debug, Clone)]
+pub struct NewFlowJob {
+    pub job_id: Uuid,
+    pub workspace_id: Uuid,
+    pub flow_id: Uuid,
+    pub snapshot: Flow,
+    pub trigger_node_id: Option<String>,
+    pub trigger_payload: Option<serde_json::Value>,
+    pub scheduled_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// A claimed durable flow execution.
+#[derive(Debug, Clone)]
+pub struct FlowJobClaim {
+    pub job_id: Uuid,
+    pub trace_id: Uuid,
+    pub workspace_id: Uuid,
+    pub flow_id: Uuid,
+    pub snapshot: Flow,
+    pub trigger_node_id: Option<String>,
+    pub trigger_payload: Option<serde_json::Value>,
+}
+
+/// Scheduler binding to one trigger in an immutable flow snapshot.
+#[derive(Debug, Clone)]
+pub struct FlowSchedule {
+    pub workspace_id: Uuid,
+    pub flow_id: Uuid,
+    pub trigger_node_id: String,
+    pub trigger_type: String,
+    pub snapshot: Flow,
+    pub config: serde_json::Value,
+    pub next_fire_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Durable flow-job lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowJobState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+    Indeterminate,
+}
+
+impl FlowJobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, StorageError> {
+        match value {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "stopped" => Ok(Self::Stopped),
+            "indeterminate" => Ok(Self::Indeterminate),
+            other => Err(StorageError::Serialization(format!(
+                "unknown flow job state: {other}"
+            ))),
+        }
+    }
+}
 /// State of an integration signing key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -86,6 +86,18 @@ const EVENT_CONFIG: Record<string, EventDisplay> = {
     detail: (e, _r) =>
       `Flow stopped${e.duration_ms != null ? ` after ${e.duration_ms}ms` : ""}`,
   },
+  flow_queued: {
+    icon: Play,
+    color: "text-amber-400",
+    label: "FLOW QUEUED",
+    detail: (e, _r) => `Queued job ${e.trace_id ?? "?"}`,
+  },
+  flow_queue_stopped: {
+    icon: XCircle,
+    color: "text-amber-400",
+    label: "QUEUE STOPPED",
+    detail: () => "Queued flow jobs stopped",
+  },
   node_started: {
     icon: Zap,
     color: "text-cyan-400",

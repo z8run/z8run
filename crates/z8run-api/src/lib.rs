@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod error;
 pub mod execution_recorder;
+pub mod flow_jobs;
 pub mod hook_limits;
 pub mod integrations;
 pub mod oidc;

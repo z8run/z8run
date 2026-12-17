@@ -11,9 +11,10 @@ use z8run_storage::migration::{
 };
 use z8run_storage::postgres::PgStorage;
 use z8run_storage::repository::{
-    personal_workspace_id, ExecutionRepository, FlowRepository, HookRoute, IntegrationKeyState,
-    IntegrationReceiptOutcome, IntegrationRunState, InviteAcceptOutcome, NewInvite, NewOpenApiSpec,
-    UserRecord, UserRepository, WorkspaceHookMatch, WorkspaceRepository, WorkspaceRole,
+    personal_workspace_id, ExecutionRepository, FlowJobState, FlowRepository, FlowSchedule,
+    HookRoute, IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunState,
+    InviteAcceptOutcome, NewFlowJob, NewInvite, NewOpenApiSpec, UserRecord, UserRepository,
+    WorkspaceHookMatch, WorkspaceRepository, WorkspaceRole,
 };
 use z8run_storage::StorageError;
 
@@ -1426,6 +1427,122 @@ async fn integration_receipt_queue_lease_and_concurrency() {
         .await,
         O::Queued(_)
     ));
+}
+
+#[tokio::test]
+async fn flow_jobs_claim_once_and_dedupe_concurrent_schedule_ticks() {
+    let pg = pg_or_skip!();
+    let owner_id = owner(&pg).await;
+    let workspace_id = personal_workspace_id(owner_id);
+    let flow = Flow::new("flow jobs");
+    pg.save_flow_in_workspace(workspace_id, &flow, Some(owner_id))
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    let manual_id = Uuid::now_v7();
+    pg.enqueue_flow_job(NewFlowJob {
+        job_id: manual_id,
+        workspace_id,
+        flow_id: flow.id,
+        snapshot: flow.clone(),
+        trigger_node_id: None,
+        trigger_payload: None,
+        scheduled_at: None,
+    })
+    .await
+    .unwrap();
+
+    let (first, second) = tokio::join!(
+        pg.claim_flow_job("worker-a", now, now + chrono::Duration::seconds(60)),
+        pg.claim_flow_job("worker-b", now, now + chrono::Duration::seconds(60)),
+    );
+    let (claim, worker_id) = match (first.unwrap(), second.unwrap()) {
+        (Some(claim), None) => (claim, "worker-a"),
+        (None, Some(claim)) => (claim, "worker-b"),
+        _ => panic!("exactly one worker must claim the job"),
+    };
+    assert_eq!(claim.job_id, manual_id);
+    assert_eq!(claim.trace_id, manual_id);
+
+    let fire_at = chrono::Utc::now() - chrono::Duration::seconds(2);
+    let schedule = FlowSchedule {
+        workspace_id,
+        flow_id: flow.id,
+        trigger_node_id: "timer-node".into(),
+        trigger_type: "timer".into(),
+        snapshot: flow.clone(),
+        config: serde_json::json!({"interval": 5000, "unit": "ms"}),
+        next_fire_at: fire_at,
+    };
+    pg.deploy_flow_with_schedules_in_workspace(
+        workspace_id,
+        flow.id,
+        Some(owner_id),
+        &flow,
+        &[],
+        &[schedule],
+    )
+    .await
+    .unwrap();
+    let due = pg.due_flow_schedules(chrono::Utc::now()).await.unwrap();
+    let schedule = due
+        .into_iter()
+        .find(|item| item.flow_id == flow.id)
+        .unwrap();
+    let next = chrono::Utc::now() + chrono::Duration::seconds(5);
+    let make_job = |job_id| NewFlowJob {
+        job_id,
+        workspace_id,
+        flow_id: flow.id,
+        snapshot: flow.clone(),
+        trigger_node_id: Some("timer-node".into()),
+        trigger_payload: Some(serde_json::json!({"trigger":"timer"})),
+        scheduled_at: Some(fire_at),
+    };
+    let (first_tick, second_tick) = tokio::join!(
+        pg.enqueue_scheduled_flow_job(&schedule, fire_at, next, make_job(Uuid::now_v7())),
+        pg.enqueue_scheduled_flow_job(&schedule, fire_at, next, make_job(Uuid::now_v7())),
+    );
+    assert_eq!(
+        u8::from(first_tick.unwrap()) + u8::from(second_tick.unwrap()),
+        1
+    );
+    assert!(!pg
+        .flow_job_cancel_requested(claim.job_id, worker_id)
+        .await
+        .unwrap());
+    assert_eq!(
+        pg.stop_flow_jobs_in_workspace(workspace_id, flow.id, chrono::Utc::now())
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(pg
+        .flow_job_cancel_requested(claim.job_id, worker_id)
+        .await
+        .unwrap());
+    assert!(pg
+        .complete_flow_job(
+            claim.job_id,
+            worker_id,
+            FlowJobState::Completed,
+            chrono::Utc::now(),
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap());
+    let status: String = sqlx::query_scalar("SELECT status FROM flow_jobs WHERE job_id = $1")
+        .bind(claim.job_id.to_string())
+        .fetch_one(pg.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "stopped");
+    assert!(pg
+        .get_deployment_in_workspace(workspace_id, flow.id)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

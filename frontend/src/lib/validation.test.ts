@@ -58,18 +58,15 @@ describe("start", () => {
     routes: [{ method: "POST", path: "/hook/f/echo" }],
   };
 
-  it("accepts deployed and running responses", () => {
+  it("accepts deployed and scheduled responses", () => {
     expect(assertStartResponse(ok).node_map.t).toBe("4c21a861");
     expect(assertStartResponse(ok).deployment_revision_id).toBe(revision);
     expect(
       assertStartResponse({
         ...ok,
-        status: "running",
-        trace_id: "tr",
-        routes: undefined,
-        deployment_revision_id: undefined,
+        status: "scheduled",
       }).status,
-    ).toBe("running");
+    ).toBe("scheduled");
   });
 
   it("rejects a node map that doesn't map ids to ids", () => {

@@ -187,16 +187,26 @@ export type CreateFlowResponse = z.infer<typeof CreateFlowResponseSchema>;
 
 /** Start/deploy response. `node_map` links engine events (by core node id)
  *  to canvas nodes. */
-export const StartFlowResponseSchema = z.looseObject({
-  flow_id: z.string(),
-  trace_id: z.string().optional(),
-  status: z.string(),
-  node_map: z.record(z.string(), z.string()),
-  routes: z
-    .array(z.object({ method: z.string(), path: z.string() }))
-    .optional(),
-  deployment_revision_id: z.uuid().optional(),
-});
+export const StartFlowResponseSchema = z
+  .looseObject({
+    flow_id: z.string(),
+    trace_id: z.string().optional(),
+    status: z.enum(["deployed", "scheduled", "queued"]),
+    node_map: z.record(z.string(), z.string()),
+    routes: z
+      .array(z.object({ method: z.string(), path: z.string() }))
+      .optional(),
+    deployment_revision_id: z.uuid().optional(),
+  })
+  .superRefine((response, context) => {
+    if (response.status === "queued" && !response.trace_id) {
+      context.addIssue({
+        code: "custom",
+        path: ["trace_id"],
+        message: "Queued flow starts require a trace ID",
+      });
+    }
+  });
 export type StartFlowResponse = z.infer<typeof StartFlowResponseSchema>;
 
 // ── Engine events (WebSocket) ────────────────────────────

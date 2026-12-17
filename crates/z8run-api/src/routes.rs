@@ -21,7 +21,7 @@ use z8run_core::flow::{Edge, Flow};
 use z8run_core::message::FlowMessage;
 use z8run_core::node::{Node, PortType};
 use z8run_storage::credential_vault::CredentialVault;
-use z8run_storage::repository::{HookRoute, NewOpenApiSpec, WorkspaceRole};
+use z8run_storage::repository::{HookRoute, NewFlowJob, NewOpenApiSpec, WorkspaceRole};
 
 static MCP_INSPECTOR_LIMIT: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(4));
@@ -585,63 +585,75 @@ async fn start_flow(
         "Starting flow execution"
     );
 
-    // Determine the HTTP entry points this flow exposes.
+    // Scheduled triggers and hook entry points are durable deployments; manual starts are durable jobs.
     let hook_routes = collect_hook_routes(&stored_flow)?;
-    let has_input_nodes = !hook_routes.is_empty();
+    let schedule_now = state
+        .storage
+        .flow_scheduler_now()
+        .await
+        .map_err(ApiError::from)?;
+    let schedules = crate::flow_jobs::schedules_from_snapshot(
+        &stored_flow,
+        ctx.workspace_id,
+        id,
+        schedule_now,
+    )?;
+    let has_schedules = !schedules.is_empty();
+    let has_input_nodes = !hook_routes.is_empty() || has_schedules;
 
-    // Return canvas_id → core UUID mapping so the frontend can
-    // correlate engine events back to canvas nodes for visual feedback.
+    // Return canvas_id → core UUID mapping so the frontend can correlate engine events.
     let node_map: serde_json::Map<String, serde_json::Value> = id_map
         .into_iter()
         .map(|(canvas_id, uuid)| (canvas_id, serde_json::Value::String(uuid.to_string())))
         .collect();
 
     if has_input_nodes {
-        // Flow has input nodes (http-in, webhook, etc.) - don't execute now.
-        // Persist an immutable snapshot plus the exact routes bound to their
-        // trigger nodes. Hooks run this snapshot, so later canvas edits don't
-        // change what a published URL executes until the next deploy (A-05).
         let deployment_revision_id = state
             .storage
-            .deploy_flow_in_workspace(
+            .deploy_flow_with_schedules_in_workspace(
                 ctx.workspace_id,
                 id,
                 Some(ctx.user_id),
                 &stored_flow,
                 &hook_routes,
+                &schedules,
             )
             .await
             .map_err(ApiError::from)?;
-
         let registered_routes = hook_route_urls(&hook_routes, id);
-        info!(flow_id = %id, routes = hook_routes.len(), "Flow deployed - waiting for hook triggers");
+        let status = if has_schedules {
+            "scheduled"
+        } else {
+            "deployed"
+        };
+        info!(flow_id = %id, routes = hook_routes.len(), schedules = schedules.len(), "Flow deployment updated");
         Ok(Json(serde_json::json!({
             "flow_id": id.to_string(),
-            "status": "deployed",
+            "status": status,
             "node_map": node_map,
             "routes": registered_routes,
             "deployment_revision_id": deployment_revision_id.to_string(),
         })))
     } else {
-        // No input nodes - execute immediately (manual/cron flow). If an
-        // earlier version of this flow was deployed with hooks, retire them:
-        // otherwise its old URLs would stay live after the triggers were removed.
+        let job_id = Uuid::now_v7();
         state
             .storage
-            .undeploy_flow_in_workspace(ctx.workspace_id, id)
+            .enqueue_flow_job(NewFlowJob {
+                job_id,
+                workspace_id: ctx.workspace_id,
+                flow_id: id,
+                snapshot: stored_flow,
+                trigger_node_id: None,
+                trigger_payload: None,
+                scheduled_at: None,
+            })
             .await
             .map_err(ApiError::from)?;
         state.hook_limits.release(id);
-
-        let trace_id = state
-            .engine
-            .execute(exec_flow)
-            .await
-            .map_err(ApiError::from)?;
         Ok(Json(serde_json::json!({
             "flow_id": id.to_string(),
-            "trace_id": trace_id.to_string(),
-            "status": "running",
+            "trace_id": job_id.to_string(),
+            "status": "queued",
             "node_map": node_map,
         })))
     }
@@ -1563,15 +1575,13 @@ async fn stop_flow(
         .await
         .map_err(ApiError::from)?;
 
-    state.engine.stop(id).await.map_err(ApiError::from)?;
-
-    // Stopping also retires the flow's public hooks; before this, a "stopped"
-    // flow kept accepting webhook requests.
     state
         .storage
-        .undeploy_flow_in_workspace(ctx.workspace_id, id)
+        .stop_flow_jobs_in_workspace(ctx.workspace_id, id, chrono::Utc::now())
         .await
         .map_err(ApiError::from)?;
+    state.engine.stop(id).await.map_err(ApiError::from)?;
+
     state.hook_limits.release(id);
     Ok(Json(serde_json::json!({
         "flow_id": id.to_string(),

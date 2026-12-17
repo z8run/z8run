@@ -7,12 +7,13 @@ use z8run_core::flow::Flow;
 
 use crate::repository::{
     personal_workspace_id, plan_group_memberships, ExecutionRecord, ExecutionRepository,
-    FlowRepository, FlowWithRevision, GroupMembershipChange, HookRoute, IntegrationIngressContext,
-    IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState,
-    IntegrationRunStatus, InviteAcceptOutcome, InvitePreview, MembershipSource, NewInvite,
-    NewOpenApiSpec, OpenApiSpecSummary, UserRecord, UserRepository, Workspace,
-    WorkspaceGroupMapping, WorkspaceHookMatch, WorkspaceInvite, WorkspaceMember,
-    WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
+    FlowJobClaim, FlowJobState, FlowRepository, FlowSchedule, FlowWithRevision,
+    GroupMembershipChange, HookRoute, IntegrationIngressContext, IntegrationKeyState,
+    IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState, IntegrationRunStatus,
+    InviteAcceptOutcome, InvitePreview, MembershipSource, NewFlowJob, NewInvite, NewOpenApiSpec,
+    OpenApiSpecSummary, UserRecord, UserRepository, Workspace, WorkspaceGroupMapping,
+    WorkspaceHookMatch, WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRepository,
+    WorkspaceRole,
 };
 use crate::{conflict_or_db, oidc_username, StorageError};
 
@@ -414,6 +415,105 @@ impl FlowRepository for PgStorage {
         tx.commit().await?;
         Ok(revision_id)
     }
+    async fn deploy_flow_with_schedules_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+        deployed_by: Option<Uuid>,
+        snapshot: &Flow,
+        routes: &[HookRoute],
+        schedules: &[FlowSchedule],
+    ) -> Result<Uuid, StorageError> {
+        let flow_id_str = flow_id.to_string();
+        let workspace_str = workspace_id.to_string();
+        let user_id_str = deployed_by.map(|u| u.to_string());
+        let snapshot_json = serde_json::to_value(snapshot)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let mut tx = self.pool.begin().await?;
+        let owned: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM flows WHERE id = $1 AND workspace_id = $2 FOR UPDATE")
+                .bind(&flow_id_str)
+                .bind(&workspace_str)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if owned.is_none() {
+            return Err(StorageError::FlowNotFound(flow_id));
+        }
+        let revision_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO deployment_revisions (revision_id, flow_id, workspace_id, snapshot, created_at) VALUES ($1, $2, $3, $4, NOW())",
+        )
+        .bind(revision_id.to_string())
+        .bind(&flow_id_str)
+        .bind(&workspace_str)
+        .bind(&snapshot_json)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM hook_routes WHERE flow_id = $1")
+            .bind(&flow_id_str)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM flow_schedules WHERE workspace_id = $1 AND flow_id = $2")
+            .bind(&workspace_str)
+            .bind(&flow_id_str)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"INSERT INTO flow_deployments (flow_id, workspace_id, user_id, snapshot, deployed_at, revision_id)
+               VALUES ($1, $2, $3, $4, NOW(), $5)
+               ON CONFLICT(flow_id) DO UPDATE SET
+                   workspace_id = EXCLUDED.workspace_id,
+                   user_id = EXCLUDED.user_id,
+                   snapshot = EXCLUDED.snapshot,
+                   deployed_at = NOW(),
+                   revision_id = EXCLUDED.revision_id"#,
+        )
+        .bind(&flow_id_str)
+        .bind(&workspace_str)
+        .bind(&user_id_str)
+        .bind(&snapshot_json)
+        .bind(revision_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        for route in routes {
+            sqlx::query(
+                r#"INSERT INTO hook_routes (flow_id, workspace_id, user_id, method, path, node_id, node_type, created_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())"#,
+            )
+            .bind(&flow_id_str)
+            .bind(&workspace_str)
+            .bind(&user_id_str)
+            .bind(&route.method)
+            .bind(&route.path)
+            .bind(&route.node_id)
+            .bind(&route.node_type)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for schedule in schedules {
+            if schedule.workspace_id != workspace_id || schedule.flow_id != flow_id {
+                return Err(StorageError::Conflict(
+                    "schedule scope does not match deployment".into(),
+                ));
+            }
+            let schedule_snapshot = serde_json::to_value(&schedule.snapshot)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            sqlx::query(
+                "INSERT INTO flow_schedules (workspace_id, flow_id, trigger_node_id, trigger_type, flow_snapshot, config, next_fire_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(&workspace_str)
+            .bind(&flow_id_str)
+            .bind(&schedule.trigger_node_id)
+            .bind(&schedule.trigger_type)
+            .bind(schedule_snapshot)
+            .bind(&schedule.config)
+            .bind(schedule.next_fire_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(revision_id)
+    }
 
     async fn find_hook_route_scoped(
         &self,
@@ -482,6 +582,11 @@ impl FlowRepository for PgStorage {
             return Err(StorageError::FlowNotFound(flow_id));
         }
         sqlx::query("DELETE FROM hook_routes WHERE flow_id = $1")
+            .bind(&flow_id_str)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM flow_schedules WHERE workspace_id = $1 AND flow_id = $2")
+            .bind(workspace_id.to_string())
             .bind(&flow_id_str)
             .execute(&mut *tx)
             .await?;
@@ -962,6 +1067,341 @@ impl FlowRepository for PgStorage {
         .rows_affected())
     }
 
+    async fn enqueue_flow_job(&self, job: NewFlowJob) -> Result<(), StorageError> {
+        let snapshot = serde_json::to_value(&job.snapshot)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let mut tx = self.pool.begin().await?;
+        let owned: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM flows WHERE id = $1 AND workspace_id = $2 FOR UPDATE")
+                .bind(job.flow_id.to_string())
+                .bind(job.workspace_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if owned.is_none() {
+            return Err(StorageError::FlowNotFound(job.flow_id));
+        }
+        sqlx::query("DELETE FROM hook_routes WHERE flow_id = $1")
+            .bind(job.flow_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM flow_schedules WHERE workspace_id = $1 AND flow_id = $2")
+            .bind(job.workspace_id.to_string())
+            .bind(job.flow_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE flow_deployments SET revision_id = NULL WHERE flow_id = $1")
+            .bind(job.flow_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO flow_jobs (job_id, trace_id, workspace_id, flow_id, flow_snapshot, trigger_node_id, trigger_payload, scheduled_at, status) VALUES ($1, $1, $2, $3, $4, $5, $6, $7, 'queued')",
+        )
+        .bind(job.job_id.to_string())
+        .bind(job.workspace_id.to_string())
+        .bind(job.flow_id.to_string())
+        .bind(snapshot)
+        .bind(job.trigger_node_id)
+        .bind(job.trigger_payload)
+        .bind(job.scheduled_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn claim_flow_job(
+        &self,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<FlowJobClaim>, StorageError> {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            serde_json::Value,
+            Option<String>,
+            Option<serde_json::Value>,
+        );
+        let row: Option<Row> = sqlx::query_as(
+            "UPDATE flow_jobs SET status = 'running', worker_id = $1, started_at = $2, lease_until = $3
+             WHERE status = 'queued' AND job_id = (
+                 SELECT job_id FROM flow_jobs WHERE status = 'queued'
+                 ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+             RETURNING job_id, trace_id, workspace_id, flow_id, flow_snapshot, trigger_node_id, trigger_payload",
+        )
+        .bind(worker_id)
+        .bind(now)
+        .bind(lease_until)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(
+            |(job, trace, workspace, flow, snapshot, trigger, payload)| {
+                Ok(FlowJobClaim {
+                    job_id: parse_uuid(&job)?,
+                    trace_id: parse_uuid(&trace)?,
+                    workspace_id: parse_uuid(&workspace)?,
+                    flow_id: parse_uuid(&flow)?,
+                    snapshot: serde_json::from_value(snapshot)
+                        .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                    trigger_node_id: trigger,
+                    trigger_payload: payload,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    async fn refresh_flow_job_lease(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        Ok(sqlx::query(
+            "UPDATE flow_jobs SET lease_until = $4 WHERE job_id = $1 AND worker_id = $2 AND status = 'running' AND lease_until > $3",
+        )
+        .bind(job_id.to_string())
+        .bind(worker_id)
+        .bind(now)
+        .bind(lease_until)
+        .execute(&self.pool)
+        .await?
+        .rows_affected() == 1)
+    }
+
+    async fn flow_job_cancel_requested(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT cancel_requested FROM flow_jobs WHERE job_id = $1 AND worker_id = $2 AND status = 'running'",
+        )
+        .bind(job_id.to_string())
+        .bind(worker_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .unwrap_or(false))
+    }
+
+    async fn complete_flow_job(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        status: FlowJobState,
+        finished_at: chrono::DateTime<chrono::Utc>,
+        error: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        if !matches!(
+            status,
+            FlowJobState::Completed | FlowJobState::Failed | FlowJobState::Stopped
+        ) {
+            return Ok(false);
+        }
+        Ok(sqlx::query(
+            "UPDATE flow_jobs SET status = CASE WHEN cancel_requested THEN 'stopped' ELSE $3 END, finished_at = $4, error = CASE WHEN cancel_requested THEN 'flow execution stopped' ELSE $5 END WHERE job_id = $1 AND worker_id = $2 AND status = 'running' AND lease_until > $6",
+        )
+        .bind(job_id.to_string())
+        .bind(worker_id)
+        .bind(status.as_str())
+        .bind(finished_at)
+        .bind(error)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected() == 1)
+    }
+
+    async fn recover_expired_flow_jobs(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StorageError> {
+        Ok(sqlx::query(
+            "UPDATE flow_jobs SET status = 'indeterminate', finished_at = $1, error = 'lease expired while running' WHERE status = 'running' AND (lease_until IS NULL OR lease_until <= $1)",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
+    async fn stop_flow_jobs_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        flow_id: Uuid,
+        finished_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let flow_exists: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM flows WHERE id = $1 AND workspace_id = $2 FOR UPDATE")
+                .bind(flow_id.to_string())
+                .bind(workspace_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if flow_exists.is_none() {
+            return Err(StorageError::FlowNotFound(flow_id));
+        }
+        let queued = sqlx::query(
+            "UPDATE flow_jobs SET status = 'stopped', finished_at = $3, error = 'stopped before execution' WHERE workspace_id = $1 AND flow_id = $2 AND status = 'queued'",
+        )
+        .bind(workspace_id.to_string())
+        .bind(flow_id.to_string())
+        .bind(finished_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let running = sqlx::query(
+            "UPDATE flow_jobs SET cancel_requested = TRUE WHERE workspace_id = $1 AND flow_id = $2 AND status = 'running'",
+        )
+        .bind(workspace_id.to_string())
+        .bind(flow_id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query("DELETE FROM flow_schedules WHERE workspace_id = $1 AND flow_id = $2")
+            .bind(workspace_id.to_string())
+            .bind(flow_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM hook_routes WHERE flow_id = $1")
+            .bind(flow_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE flow_deployments SET revision_id = NULL WHERE flow_id = $1")
+            .bind(flow_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(queued + running)
+    }
+    async fn flow_scheduler_now(&self) -> Result<chrono::DateTime<chrono::Utc>, StorageError> {
+        Ok(
+            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT NOW()")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn due_flow_schedules(
+        &self,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<FlowSchedule>, StorageError> {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            serde_json::Value,
+            serde_json::Value,
+            chrono::DateTime<chrono::Utc>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT workspace_id, flow_id, trigger_node_id, trigger_type, flow_snapshot, config, next_fire_at FROM flow_schedules WHERE next_fire_at <= NOW() ORDER BY next_fire_at LIMIT 100",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(workspace, flow, trigger, kind, snapshot, config, next_fire_at)| {
+                    Ok(FlowSchedule {
+                        workspace_id: parse_uuid(&workspace)?,
+                        flow_id: parse_uuid(&flow)?,
+                        trigger_node_id: trigger,
+                        trigger_type: kind,
+                        snapshot: serde_json::from_value(snapshot)
+                            .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                        config,
+                        next_fire_at,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    async fn skip_missed_flow_schedule(
+        &self,
+        schedule: &FlowSchedule,
+        next_fire_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        if next_fire_at <= schedule.next_fire_at {
+            return Err(StorageError::Serialization(
+                "next schedule time must advance".into(),
+            ));
+        }
+        Ok(sqlx::query(
+            "UPDATE flow_schedules SET next_fire_at = $1 WHERE workspace_id = $2 AND flow_id = $3 AND trigger_node_id = $4 AND next_fire_at = $5 AND next_fire_at <= NOW()",
+        )
+        .bind(next_fire_at)
+        .bind(schedule.workspace_id.to_string())
+        .bind(schedule.flow_id.to_string())
+        .bind(&schedule.trigger_node_id)
+        .bind(schedule.next_fire_at)
+        .execute(&self.pool)
+        .await?
+        .rows_affected() == 1)
+    }
+    async fn enqueue_scheduled_flow_job(
+        &self,
+        schedule: &FlowSchedule,
+        expected_fire_at: chrono::DateTime<chrono::Utc>,
+        next_fire_at: chrono::DateTime<chrono::Utc>,
+        job: NewFlowJob,
+    ) -> Result<bool, StorageError> {
+        if job.workspace_id != schedule.workspace_id
+            || job.flow_id != schedule.flow_id
+            || job.trigger_node_id.as_deref() != Some(&schedule.trigger_node_id)
+            || job.scheduled_at != Some(expected_fire_at)
+            || next_fire_at <= expected_fire_at
+        {
+            return Err(StorageError::Serialization(
+                "scheduled job does not match schedule".into(),
+            ));
+        }
+        let mut tx = self.pool.begin().await?;
+        let got_lock: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(0x7a38_7363_6864_i64)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !got_lock {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let advanced = sqlx::query(
+            "UPDATE flow_schedules SET next_fire_at = $1 WHERE workspace_id = $2 AND flow_id = $3 AND trigger_node_id = $4 AND next_fire_at = $5 AND next_fire_at <= NOW()",
+        )
+        .bind(next_fire_at)
+        .bind(schedule.workspace_id.to_string())
+        .bind(schedule.flow_id.to_string())
+        .bind(&schedule.trigger_node_id)
+        .bind(expected_fire_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if advanced != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let snapshot = serde_json::to_value(job.snapshot)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO flow_jobs (job_id, trace_id, workspace_id, flow_id, flow_snapshot, trigger_node_id, trigger_payload, scheduled_at, status) VALUES ($1, $1, $2, $3, $4, $5, $6, $7, 'queued')",
+        )
+        .bind(job.job_id.to_string())
+        .bind(job.workspace_id.to_string())
+        .bind(job.flow_id.to_string())
+        .bind(snapshot)
+        .bind(job.trigger_node_id)
+        .bind(job.trigger_payload)
+        .bind(job.scheduled_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
     async fn integration_run_status_in_workspace(
         &self,
         workspace_id: Uuid,

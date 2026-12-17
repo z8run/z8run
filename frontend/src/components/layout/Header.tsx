@@ -2,7 +2,7 @@ import { flowsApi } from "@/api/flows";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { useEngineStore } from "@/hooks/useEngineSocket";
 import { canEdit } from "@/lib/returnTo";
-import type { FlowPresenceUser } from "@/lib/schemas";
+import type { EngineEvent, FlowPresenceUser } from "@/lib/schemas";
 import { useAuthStore } from "@/stores/authStore";
 import { useFlowStore } from "@/stores/flowStore";
 import { usePresenceStore } from "@/stores/presenceStore";
@@ -34,6 +34,38 @@ function userInitials(username: string): string {
   ).toUpperCase();
 }
 
+function hasPendingFlowJob(
+  logs: readonly { event: EngineEvent }[],
+  flowId: string | null,
+): boolean {
+  if (!flowId) return false;
+  return logs.some((entry, index) => {
+    const event = entry.event;
+    if (
+      event.type !== "flow_queued" ||
+      event.flow_id !== flowId ||
+      !event.trace_id
+    ) {
+      return false;
+    }
+    return !logs.some((later, laterIndex) => {
+      const laterEvent = later.event;
+      if (laterEvent.flow_id !== flowId) return false;
+      if (laterEvent.type === "flow_queue_stopped" && laterIndex > index)
+        return true;
+      return (
+        laterEvent.trace_id === event.trace_id &&
+        [
+          "flow_started",
+          "flow_completed",
+          "flow_error",
+          "flow_stopped",
+        ].includes(laterEvent.type)
+      );
+    });
+  });
+}
+
 export function Header() {
   const flowName = useFlowStore((s) => s.flowName);
   const flowId = useFlowStore((s) => s.flowId);
@@ -48,11 +80,12 @@ export function Header() {
   const setSaveConflict = useFlowStore((s) => s.setSaveConflict);
   const setSaveError = useFlowStore((s) => s.setSaveError);
   const running = useEngineStore((s) => s.running);
+  const logs = useEngineStore((s) => s.logs);
+  const queued = hasPendingFlowJob(logs, flowId);
   const deployed = useFlowStore((s) => s.deployed);
   const setDeployed = useFlowStore((s) => s.setDeployed);
-  // A deployed hook flow is idle between requests, so it must be stoppable
-  // even when nothing is executing right now.
-  const canStop = running || deployed;
+  // Queued executions and deployed inputs remain stoppable while idle.
+  const canStop = running || deployed || queued;
   const wsConnected = useEngineStore((s) => s.connected);
   const reactFlow = useReactFlow();
   // Viewers read only; the backend enforces this regardless.
@@ -279,7 +312,16 @@ export function Header() {
               useEngineStore.getState().setNodeMap({});
               const res = await flowsApi.start(flowId);
               // Hook flows stay live after deploy; run-once flows don't.
-              setDeployed(res.status === "deployed");
+              setDeployed(
+                res.status === "deployed" || res.status === "scheduled",
+              );
+              if (res.status === "queued" && res.trace_id) {
+                useEngineStore.getState().addLog({
+                  type: "flow_queued",
+                  flow_id: flowId,
+                  trace_id: res.trace_id,
+                });
+              }
               if (res.node_map) {
                 useEngineStore.getState().setNodeMap(res.node_map);
               }
@@ -323,12 +365,26 @@ export function Header() {
           type="button"
           disabled={!editable || !canStop || !flowId}
           title={
-            deployed ? "Stop and take the public hooks offline" : undefined
+            queued
+              ? "Stop queued or running flow jobs"
+              : deployed
+                ? "Stop and take hooks or schedules offline"
+                : undefined
           }
           onClick={async () => {
             if (!flowId) return;
             try {
+              const wasQueued = hasPendingFlowJob(
+                useEngineStore.getState().logs,
+                flowId,
+              );
               await flowsApi.stop(flowId);
+              if (wasQueued) {
+                useEngineStore.getState().addLog({
+                  type: "flow_queue_stopped",
+                  flow_id: flowId,
+                });
+              }
               setDeployed(false);
             } catch (err) {
               console.error("Stop failed:", err);

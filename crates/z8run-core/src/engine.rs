@@ -435,7 +435,7 @@ impl FlowEngine {
         flow: Flow,
         trigger_msg: Option<FlowMessage>,
     ) -> Z8Result<Uuid> {
-        self.start_execution(flow, trigger_msg, None).await
+        self.start_execution(flow, trigger_msg, None, None).await
     }
 
     /// Executes a flow with a trigger message and waits for its terminal outcome.
@@ -446,7 +446,21 @@ impl FlowEngine {
         trigger_msg: FlowMessage,
     ) -> Z8Result<ExecutionOutcome> {
         let (tx, rx) = oneshot::channel();
-        self.start_execution(flow, Some(trigger_msg), Some(tx))
+        self.start_execution(flow, Some(trigger_msg), Some(tx), None)
+            .await?;
+        rx.await
+            .map_err(|_| Z8Error::Internal("execution task ended without an outcome".into()))
+    }
+
+    /// Executes a flow, assigning a durable job id as its trace id, and waits for completion.
+    pub async fn execute_and_wait(
+        &self,
+        flow: Flow,
+        trigger: Option<FlowMessage>,
+        trace_id: Uuid,
+    ) -> Z8Result<ExecutionOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.start_execution(flow, trigger, Some(tx), Some(trace_id))
             .await?;
         rx.await
             .map_err(|_| Z8Error::Internal("execution task ended without an outcome".into()))
@@ -457,11 +471,14 @@ impl FlowEngine {
         flow: Flow,
         trigger_msg: Option<FlowMessage>,
         done: Option<oneshot::Sender<ExecutionOutcome>>,
+        forced_trace_id: Option<Uuid>,
     ) -> Z8Result<Uuid> {
-        let trace_id = trigger_msg
-            .as_ref()
-            .map(|m| m.trace_id)
-            .unwrap_or_else(Uuid::now_v7);
+        let trace_id = forced_trace_id.unwrap_or_else(|| {
+            trigger_msg
+                .as_ref()
+                .map(|message| message.trace_id)
+                .unwrap_or_else(Uuid::now_v7)
+        });
         let flow_id = flow.id;
 
         info!("Compiling execution plan");
@@ -964,6 +981,24 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(matches!(outcome, ExecutionOutcome::Failed(e) if e.contains("missing_type")));
+    }
+
+    #[tokio::test]
+    async fn execute_and_wait_uses_job_id_as_trace_id() {
+        let engine = FlowEngine::new();
+        engine
+            .register_node_type(Arc::new(crate::nodes::debug::DebugNodeFactory))
+            .await;
+        let flow = trivial_flow();
+        let mut events = engine.subscribe_events();
+        let job_id = Uuid::now_v7();
+
+        let outcome = engine.execute_and_wait(flow, None, job_id).await.unwrap();
+        assert_eq!(outcome, ExecutionOutcome::Completed);
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            EngineEvent::FlowStarted { trace_id, .. } if trace_id == job_id
+        ));
     }
 
     /// FUNC-004: the cancellation primitive must wake a driver already awaiting

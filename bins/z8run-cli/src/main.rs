@@ -481,6 +481,7 @@ async fn cmd_serve(
     }
 
     let _integration_worker = z8run_api::integrations::spawn_worker(Arc::clone(&state));
+    let _flow_job_workers = z8run_api::flow_jobs::spawn_workers(Arc::clone(&state));
     // Build router
     let app = z8run_api::build_router(state);
 

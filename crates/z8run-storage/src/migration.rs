@@ -1763,6 +1763,154 @@ async fn sqlite_v14_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Stora
     Ok(())
 }
 
+/// PostgreSQL V15: durable flow jobs and scheduler bindings.
+pub const PG_MIGRATION_V15: &str = r#"
+CREATE TABLE flow_jobs (
+    job_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL UNIQUE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    flow_snapshot JSONB NOT NULL,
+    trigger_node_id TEXT,
+    trigger_payload JSONB,
+    scheduled_at TIMESTAMPTZ,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'stopped', 'indeterminate')),
+    worker_id TEXT,
+    lease_until TIMESTAMPTZ,
+    cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    error TEXT,
+    UNIQUE (flow_id, trigger_node_id, scheduled_at)
+);
+
+CREATE INDEX idx_flow_jobs_queue ON flow_jobs(created_at, job_id) WHERE status = 'queued';
+CREATE INDEX idx_flow_jobs_flow ON flow_jobs(workspace_id, flow_id, status);
+
+CREATE TABLE flow_schedules (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    trigger_node_id TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    flow_snapshot JSONB NOT NULL,
+    config JSONB NOT NULL,
+    next_fire_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (workspace_id, flow_id, trigger_node_id)
+);
+
+CREATE INDEX idx_flow_schedules_due ON flow_schedules(next_fire_at);
+"#;
+
+/// SQLite V15: durable flow jobs and scheduler bindings.
+pub const SQLITE_MIGRATION_V15: &str = r#"
+CREATE TABLE flow_jobs (
+    job_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL UNIQUE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    flow_snapshot TEXT NOT NULL,
+    trigger_node_id TEXT,
+    trigger_payload TEXT,
+    scheduled_at TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'stopped', 'indeterminate')),
+    worker_id TEXT,
+    lease_until TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    started_at TEXT,
+    finished_at TEXT,
+    error TEXT,
+    UNIQUE (flow_id, trigger_node_id, scheduled_at)
+);
+
+CREATE INDEX idx_flow_jobs_queue ON flow_jobs(created_at, job_id) WHERE status = 'queued';
+CREATE INDEX idx_flow_jobs_flow ON flow_jobs(workspace_id, flow_id, status);
+
+CREATE TABLE flow_schedules (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    trigger_node_id TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    flow_snapshot TEXT NOT NULL,
+    config TEXT NOT NULL,
+    next_fire_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, flow_id, trigger_node_id)
+);
+
+CREATE INDEX idx_flow_schedules_due ON flow_schedules(next_fire_at);
+"#;
+
+/// Advisory lock serializing PostgreSQL V15 migration application.
+const PG_V15_LOCK: i64 = 0x7a38_7275_6e3f;
+
+async fn apply_pg_v15(pool: &sqlx::PgPool) -> Result<(), StorageError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(PG_V15_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let applied: Option<(i32,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 15")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if applied.is_some() {
+        tx.rollback().await?;
+        return Ok(());
+    }
+    for stmt in &split_statements(PG_MIGRATION_V15) {
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StorageError::Migration(format!("V15 failed: {e}")))?;
+    }
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (15, NOW())")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn apply_sqlite_v15(pool: &sqlx::SqlitePool) -> Result<(), StorageError> {
+    let mut conn = pool.acquire().await?;
+    let applied: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 15")
+            .fetch_optional(&mut *conn)
+            .await?;
+    if applied.is_some() {
+        return Ok(());
+    }
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let outcome: Result<(), StorageError> = async {
+        let applied: Option<(i64,)> =
+            sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 15")
+                .fetch_optional(&mut *conn)
+                .await?;
+        if applied.is_some() {
+            sqlx::query("ROLLBACK").execute(&mut *conn).await?;
+            return Ok(());
+        }
+        for stmt in &split_statements(SQLITE_MIGRATION_V15) {
+            sqlx::query(migration_statement(stmt))
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| StorageError::Migration(format!("V15 failed: {e}")))?;
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (15, ?1)")
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("COMMIT").execute(&mut *conn).await?;
+        Ok(())
+    }
+    .await;
+    if outcome.is_err() && sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+        conn.close_on_drop();
+    }
+    outcome
+}
+
 /// Advisory lock key serializing concurrent PostgreSQL V9 runs.
 const PG_V9_LOCK: i64 = 0x7a38_7275_6e39;
 
@@ -2018,6 +2166,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
     apply_pg_v12(pool).await?;
     apply_pg_v13(pool).await?;
     apply_pg_v14(pool).await?;
+    apply_pg_v15(pool).await?;
 
     Ok(())
 }
@@ -2178,6 +2327,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
     apply_sqlite_v12(pool).await?;
     apply_sqlite_v13(pool).await?;
     apply_sqlite_v14(pool).await?;
+    apply_sqlite_v15(pool).await?;
 
     Ok(())
 }
@@ -2199,7 +2349,7 @@ mod integration_schema_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
 
         for table in [
             "integration_accounts",
@@ -2209,6 +2359,8 @@ mod integration_schema_tests {
             "integration_receipts",
             "integration_runs",
             "workspace_openapi_specs",
+            "flow_jobs",
+            "flow_schedules",
         ] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
