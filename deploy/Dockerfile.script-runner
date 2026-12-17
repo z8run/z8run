@@ -1,0 +1,44 @@
+# Build the shared runner once, then produce one runtime-specific image per target.
+ARG DENO_IMAGE=denoland/deno:2.5.6
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.9.11
+FROM rust:1.95-bookworm AS runner-build
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY crates/z8run-core/Cargo.toml crates/z8run-core/Cargo.toml
+COPY crates/z8run-api/Cargo.toml crates/z8run-api/Cargo.toml
+COPY crates/z8run-storage/Cargo.toml crates/z8run-storage/Cargo.toml
+COPY crates/z8run-runtime/Cargo.toml crates/z8run-runtime/Cargo.toml
+COPY bins/z8run-cli/Cargo.toml bins/z8run-cli/Cargo.toml
+COPY crates/ crates/
+COPY bins/ bins/
+RUN cargo build --locked --release -p z8run-cli --bin script-runner
+
+FROM ${DENO_IMAGE} AS deno-runtime
+
+FROM ${UV_IMAGE} AS uv-runtime
+
+FROM debian:bookworm-slim AS runner-base
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 z8run \
+    && useradd --system --uid 10001 --gid z8run --no-create-home z8run
+COPY --from=runner-build --chown=10001:10001 /build/target/release/script-runner /usr/local/bin/script-runner
+ENTRYPOINT ["/usr/local/bin/script-runner"]
+
+FROM runner-base AS script-typescript
+COPY --from=deno-runtime /usr/bin/deno /usr/local/bin/deno
+USER 10001:10001
+
+FROM runner-base AS script-python
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=uv-runtime /uv /usr/local/bin/uv
+USER 10001:10001
+
+FROM runner-base AS script-bash
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash \
+    && rm -rf /var/lib/apt/lists/*
+USER 10001:10001

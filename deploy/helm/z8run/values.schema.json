@@ -65,6 +65,38 @@
         }
       ]
     },
+    "scripts": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "images": {
+          "type": "object",
+          "properties": {
+            "typescript": { "type": "string" },
+            "python": { "type": "string" },
+            "bash": { "type": "string" }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+          "then": {
+            "required": ["images"],
+            "properties": {
+              "images": {
+                "required": ["typescript", "python", "bash"],
+                "properties": {
+                  "typescript": { "pattern": "^.+@sha256:[a-f0-9]{64}$" },
+                  "python": { "pattern": "^.+@sha256:[a-f0-9]{64}$" },
+                  "bash": { "pattern": "^.+@sha256:[a-f0-9]{64}$" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
     "extraEnv": { "type": "array" },
     "persistence": {
       "type": "object",

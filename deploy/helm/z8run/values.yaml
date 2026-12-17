@@ -40,6 +40,13 @@ resonate:
   # Existing Secret containing the public.pem key.
   publicKeySecret: ""
 
+
+scripts:
+  enabled: false
+  images:
+    typescript: ""
+    python: ""
+    bash: ""
 extraEnv: []
 
 persistence:

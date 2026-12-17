@@ -26,6 +26,8 @@ pub struct AppState {
     pub vault: Arc<dyn CredentialVault>,
     /// Workspace-scoped Resonate HTTP and promise-binding gateway.
     pub(crate) resonate_gateway: Arc<crate::resonate::ApiResonateGateway>,
+    /// Workspace vault and Kubernetes gateway for isolated script Jobs.
+    pub(crate) script_gateway: Arc<crate::script_jobs::ApiScriptGateway>,
     /// Secret for signing JWT tokens.
     pub jwt_secret: String,
     /// Server port.
@@ -72,6 +74,9 @@ impl AppState {
             Arc::clone(&storage),
             Arc::clone(&vault),
         ));
+        let script_gateway = Arc::new(crate::script_jobs::ApiScriptGateway::from_env(Arc::clone(
+            &vault,
+        )));
         let responders: WebhookResponders = Arc::new(RwLock::new(HashMap::new()));
         http_out::init_webhook_responders(Arc::clone(&responders));
 
@@ -108,6 +113,7 @@ impl AppState {
             executions,
             vault,
             resonate_gateway,
+            script_gateway,
             jwt_secret,
             port,
             oidc: None,
@@ -129,6 +135,17 @@ impl AppState {
             .register_node_type(Arc::new(
                 z8run_core::nodes::resonate::ResonateNodeFactory::new(gateway),
             ))
+            .await;
+    }
+
+    /// Registers the stateful isolated script executor after built-in nodes.
+    pub async fn register_script_node(&self) {
+        let gateway: Arc<dyn z8run_core::script::ScriptGateway> =
+            Arc::clone(&self.script_gateway) as Arc<dyn z8run_core::script::ScriptGateway>;
+        self.engine
+            .register_node_type(Arc::new(z8run_core::nodes::script::ScriptNodeFactory::new(
+                gateway,
+            )))
             .await;
     }
 

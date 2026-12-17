@@ -514,6 +514,7 @@ async fn cmd_serve(
     // Register built-in node executors
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
     state.register_resonate_node().await;
+    state.register_script_node().await;
     tracing::info!("Built-in nodes registered");
 
     // Hand the scanned plugins to the engine.

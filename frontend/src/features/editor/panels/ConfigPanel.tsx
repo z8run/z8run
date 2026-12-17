@@ -5,6 +5,10 @@ import {
 } from "@/components/ui/CodeEditor";
 import { VaultCredentialField } from "@/components/ui/VaultCredentialField";
 import { type FieldDescriptor, lookupField } from "@/lib/fieldRegistry";
+import {
+  MAX_SCRIPT_SOURCE_BYTES,
+  scriptSourceByteLength,
+} from "@/lib/scriptValidation";
 import { useFlowStore } from "@/stores/flowStore";
 import { useUIStore } from "@/stores/uiStore";
 import type { NodeStatus, Z8NodeData } from "@/types/flow";
@@ -23,6 +27,10 @@ import {
 import { McpToolPicker } from "./McpToolPicker";
 import { NodeTestPanel } from "./NodeTestPanel";
 import { OpenApiOperationPicker } from "./OpenApiOperationPicker";
+import { ScriptParameterForm } from "./ScriptParameterForm";
+import { ScriptSecretEnvForm } from "./ScriptSecretEnvForm";
+
+const SCRIPT_LANGUAGES = ["typescript", "python", "bash"] as const;
 
 const STATUS_BADGES: Record<
   NodeStatus,
@@ -261,17 +269,19 @@ function SmartConfigField({
   ]);
 
   const ariaLabel =
-    nodeType === "mcp"
-      ? fieldKey === "serverUrl"
-        ? "MCP server URL"
-        : fieldKey === "bearerToken"
-          ? "MCP bearer token"
-          : "MCP timeout in milliseconds"
-      : nodeType === "resonate"
-        ? `Resonate ${humanizeKey(fieldKey).toLowerCase()}`
-        : nodeType === "webhook-trigger"
-          ? `Webhook ${humanizeKey(fieldKey).toLowerCase()}`
-          : undefined;
+    nodeType === "script"
+      ? `Script ${humanizeKey(fieldKey).toLowerCase()}`
+      : nodeType === "mcp"
+        ? fieldKey === "serverUrl"
+          ? "MCP server URL"
+          : fieldKey === "bearerToken"
+            ? "MCP bearer token"
+            : "MCP timeout in milliseconds"
+        : nodeType === "resonate"
+          ? `Resonate ${humanizeKey(fieldKey).toLowerCase()}`
+          : nodeType === "webhook-trigger"
+            ? `Webhook ${humanizeKey(fieldKey).toLowerCase()}`
+            : undefined;
 
   if (
     !COMPLEX_FIELDS.has(fieldKey) &&
@@ -325,6 +335,65 @@ function SmartConfigField({
         }
         onBaseUrlChange={(baseUrl) => onConfigChange?.("baseUrl", baseUrl)}
         onParamsChange={(params) => onConfigChange?.("params", params)}
+      />
+    );
+  }
+  if (nodeType === "script" && fieldKey === "source") {
+    const source = String(value ?? "");
+    const sourceBytes = scriptSourceByteLength(source);
+    const language =
+      SCRIPT_LANGUAGES.find((candidate) => candidate === allConfig?.language) ??
+      "typescript";
+    const sourceError =
+      source.trim() === ""
+        ? "Script source is required."
+        : sourceBytes > MAX_SCRIPT_SOURCE_BYTES
+          ? `Script source is ${sourceBytes.toLocaleString()} bytes; the limit is 65,536.`
+          : null;
+
+    return (
+      <div className="space-y-1">
+        <CodeEditor
+          ariaLabel="Script source"
+          code={source}
+          language={language}
+          availableLanguages={SCRIPT_LANGUAGES}
+          onCodeChange={onChange}
+          onLanguageChange={(next) => onConfigChange?.("language", next)}
+          nodeLabel={nodeLabel}
+          placeholder="Write the isolated script..."
+        />
+        <p
+          role={sourceError ? "alert" : undefined}
+          className={
+            sourceError
+              ? "text-[10px] text-red-400"
+              : "text-[10px] text-slate-500"
+          }
+        >
+          {sourceError ??
+            `${sourceBytes.toLocaleString()} / 65,536 UTF-8 bytes`}
+        </p>
+      </div>
+    );
+  }
+
+  if (nodeType === "script" && fieldKey === "parametersSchema") {
+    return (
+      <ScriptParameterForm
+        schema={allConfig?.parametersSchema}
+        parameters={allConfig?.parameters}
+        onSchemaChange={(next) => onConfigChange?.("parametersSchema", next)}
+        onParametersChange={(next) => onConfigChange?.("parameters", next)}
+      />
+    );
+  }
+
+  if (nodeType === "script" && fieldKey === "secretEnv") {
+    return (
+      <ScriptSecretEnvForm
+        value={value}
+        onChange={(next) => onConfigChange?.("secretEnv", next)}
       />
     );
   }
@@ -2322,6 +2391,12 @@ function SmartConfigField({
 function hasSmartField(key: string, nodeType: string): boolean {
   // Registry-driven fields
   if (lookupField(nodeType, key)) return true;
+  if (
+    nodeType === "script" &&
+    ["source", "parametersSchema", "secretEnv"].includes(key)
+  ) {
+    return true;
+  }
 
   const AI_NODES = [
     "llm",
@@ -2702,9 +2777,14 @@ export function ConfigPanel() {
                   return null;
                 }
                 // Hide language field when it's paired with a code field (handled by CodeEditor)
-                if (key === "language" && config.code !== undefined) {
+                if (
+                  key === "language" &&
+                  (config.code !== undefined ||
+                    (nodeType === "script" && config.source !== undefined))
+                ) {
                   return null;
                 }
+                if (nodeType === "script" && key === "parameters") return null;
 
                 // Switch rules get a dedicated editor
                 if (

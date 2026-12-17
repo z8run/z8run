@@ -3,6 +3,8 @@ import { json } from "@codemirror/lang-json";
 import { python } from "@codemirror/lang-python";
 import { rust } from "@codemirror/lang-rust";
 import { sql } from "@codemirror/lang-sql";
+import { StreamLanguage } from "@codemirror/language";
+import { shell } from "@codemirror/legacy-modes/mode/shell";
 import { EditorView } from "@codemirror/view";
 import CodeMirror from "@uiw/react-codemirror";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -17,6 +19,7 @@ export const CODE_LANGUAGES = [
   { value: "json", label: "JSON" },
   { value: "rust", label: "Rust" },
   { value: "shell", label: "Shell" },
+  { value: "bash", label: "Bash" },
   { value: "text", label: "Plain Text" },
 ] as const;
 
@@ -93,6 +96,9 @@ function getLanguageExtension(lang: CodeLanguage) {
       return json();
     case "rust":
       return rust();
+    case "bash":
+    case "shell":
+      return StreamLanguage.define(shell);
     default:
       return [];
   }
@@ -261,12 +267,14 @@ function LanguageBar({
   language,
   code,
   onLanguageChange,
+  availableLanguages = CODE_LANGUAGES.map((item) => item.value),
   rightContent,
   className,
 }: {
   language: CodeLanguage;
   code: string;
   onLanguageChange: (lang: CodeLanguage) => void;
+  availableLanguages?: readonly CodeLanguage[];
   rightContent?: React.ReactNode;
   className?: string;
 }) {
@@ -288,15 +296,18 @@ function LanguageBar({
             backgroundPosition: "right center",
           }}
         >
-          {CODE_LANGUAGES.map((l) => (
-            <option
-              key={l.value}
-              value={l.value}
-              className="bg-slate-800 text-slate-200"
-            >
-              {l.label}
-            </option>
-          ))}
+          {availableLanguages.map((value) => {
+            const option = CODE_LANGUAGES.find((item) => item.value === value);
+            return option ? (
+              <option
+                key={option.value}
+                value={option.value}
+                className="bg-slate-800 text-slate-200"
+              >
+                {option.label}
+              </option>
+            ) : null;
+          })}
         </select>
       </div>
 
@@ -306,8 +317,12 @@ function LanguageBar({
           type="button"
           onClick={() => {
             const detected = detectLanguage(code);
-            if (detected !== language) {
-              onLanguageChange(detected);
+            const detectedLanguage =
+              detected === "shell" && availableLanguages.includes("bash")
+                ? "bash"
+                : detected;
+            if (availableLanguages.includes(detectedLanguage)) {
+              onLanguageChange(detectedLanguage);
             }
           }}
           className="text-[10px] text-slate-600 hover:text-slate-400 transition-colors px-1.5 py-0.5
@@ -328,6 +343,7 @@ function FullscreenEditor({
   language,
   onCodeChange,
   onLanguageChange,
+  availableLanguages,
   onClose,
   placeholder,
   nodeLabel,
@@ -337,6 +353,7 @@ function FullscreenEditor({
   language: CodeLanguage;
   onCodeChange: (code: string) => void;
   onLanguageChange: (lang: CodeLanguage) => void;
+  availableLanguages: readonly CodeLanguage[];
   onClose: () => void;
   placeholder: string;
   nodeLabel?: string;
@@ -427,6 +444,7 @@ function FullscreenEditor({
         code={code}
         onLanguageChange={onLanguageChange}
         className="border-b border-slate-800 px-4"
+        availableLanguages={availableLanguages}
       />
 
       {/* Editor area - fills remaining space */}
@@ -487,6 +505,7 @@ interface CodeEditorProps {
   /** Optional node label shown in the fullscreen header */
   nodeLabel?: string;
   ariaLabel?: string;
+  availableLanguages?: readonly CodeLanguage[];
 }
 
 export function CodeEditor({
@@ -499,6 +518,7 @@ export function CodeEditor({
   placeholder = "// Write your code here...",
   nodeLabel,
   ariaLabel,
+  availableLanguages = CODE_LANGUAGES.map((item) => item.value),
 }: CodeEditorProps) {
   const [isFullscreen, setIsFullscreen] = useState(false);
 
@@ -534,6 +554,7 @@ export function CodeEditor({
           language={language}
           code={code}
           onLanguageChange={onLanguageChange}
+          availableLanguages={availableLanguages}
           className="border border-slate-700 rounded-t-md"
           rightContent={
             <button
@@ -580,6 +601,7 @@ export function CodeEditor({
           placeholder={placeholder}
           nodeLabel={nodeLabel}
           ariaLabel={ariaLabel}
+          availableLanguages={availableLanguages}
         />
       )}
     </>

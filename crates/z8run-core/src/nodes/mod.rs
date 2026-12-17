@@ -33,6 +33,7 @@ pub mod openapi;
 pub mod prompt_template;
 pub mod resonate;
 pub mod sanitize;
+pub mod script;
 pub mod structured_output;
 pub mod stt;
 pub mod summarizer;

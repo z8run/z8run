@@ -1,0 +1,17 @@
+{{- if .Values.scripts.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "z8run.fullname" . }}-script-jobs
+  labels:
+    {{- include "z8run.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      z8run.io/script-runner: "true"
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+{{- end }}

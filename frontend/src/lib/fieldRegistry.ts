@@ -908,7 +908,15 @@ export const FIELD_REGISTRY: Record<FieldKey, FieldDescriptor> = {
     unit: "ms",
   },
 
-
+  // ─── Isolated Script ─────────────────────────────────────────────
+  "script:timeoutMs": {
+    type: "number-unit",
+    defaultValue: 60_000,
+    min: 1_000,
+    max: 300_000,
+    step: 1_000,
+    unit: "ms",
+  },
   // ─── Webhook ───────────────────────────────────────────────────
   "webhook:path": {
     type: "text",

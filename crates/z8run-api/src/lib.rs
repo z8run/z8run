@@ -17,6 +17,7 @@ pub(crate) mod presence;
 pub mod rate_limit;
 pub mod resonate;
 pub mod routes;
+pub mod script_jobs;
 pub mod state;
 pub mod ui;
 pub mod workspace;

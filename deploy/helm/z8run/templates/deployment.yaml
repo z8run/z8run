@@ -11,9 +11,17 @@
 {{- fail "oidc.enabled requires config.publicBaseUrl, oidc.issuer and oidc.clientId" }}
 {{- end }}
 {{- end }}
+{{- if .Values.scripts.enabled }}
+{{- range $language := list "typescript" "python" "bash" }}
+{{- $image := index $.Values.scripts.images $language | default "" }}
+{{- if not (regexMatch "^.+@sha256:[a-f0-9]{64}$" $image) }}
+{{- fail (printf "scripts.enabled requires scripts.images.%s pinned to @sha256:<64 lowercase hex>" $language) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- range .Values.extraEnv }}
-{{- if and (kindIs "map" .) (eq (get . "name") "Z8_CLUSTER_MODE") }}
-{{- fail "Z8_CLUSTER_MODE is managed by replicaCount" }}
+{{- if and (kindIs "map" .) (has (get . "name") (list "Z8_CLUSTER_MODE" "Z8_SCRIPTS_ENABLED" "Z8_SCRIPT_IMAGE_TS" "Z8_SCRIPT_IMAGE_PY" "Z8_SCRIPT_IMAGE_BASH")) }}
+{{- fail "Z8_CLUSTER_MODE and script-job settings are managed by the chart" }}
 {{- end }}
 {{- end }}
 apiVersion: apps/v1
@@ -35,6 +43,7 @@ spec:
       labels:
         {{- include "z8run.selectorLabels" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: {{ .Values.scripts.enabled }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -89,6 +98,16 @@ spec:
             {{- with .Values.config.egressAllow }}
             - name: Z8_EGRESS_ALLOW
               value: {{ . | quote }}
+            {{- end }}
+            - name: Z8_SCRIPTS_ENABLED
+              value: {{ .Values.scripts.enabled | quote }}
+            {{- if .Values.scripts.enabled }}
+            - name: Z8_SCRIPT_IMAGE_TS
+              value: {{ required "scripts.images.typescript is required when scripts are enabled" .Values.scripts.images.typescript | quote }}
+            - name: Z8_SCRIPT_IMAGE_PY
+              value: {{ required "scripts.images.python is required when scripts are enabled" .Values.scripts.images.python | quote }}
+            - name: Z8_SCRIPT_IMAGE_BASH
+              value: {{ required "scripts.images.bash is required when scripts are enabled" .Values.scripts.images.bash | quote }}
             {{- end }}
             {{- if .Values.oidc.enabled }}
             - name: Z8_OIDC_ISSUER

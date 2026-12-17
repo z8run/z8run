@@ -368,6 +368,11 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
                     }
                 }
             }
+            if node_type == "script" {
+                validate_script_canvas_config(
+                    data.get("config").unwrap_or(&serde_json::Value::Null),
+                )?;
+            }
             if node_type == "resonate" {
                 let config = data.get("config").unwrap_or(&serde_json::Value::Null);
                 let action = config
@@ -434,6 +439,30 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
     }
 
     validate_resonate_callback_origins(payload)?;
+    Ok(())
+}
+
+fn validate_script_canvas_config(config: &serde_json::Value) -> Result<(), ApiError> {
+    z8run_core::script::validate_script_config(config).map_err(ApiError::bad_request)?;
+    if let Some(secret_env) = config
+        .get("secretEnv")
+        .and_then(serde_json::Value::as_object)
+    {
+        for reference in secret_env.values() {
+            let key = reference
+                .as_str()
+                .and_then(|reference| reference.strip_prefix("vault:"))
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("Script secrets must be workspace vault references")
+                })?;
+            if key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX) {
+                return Err(ApiError::bad_request(
+                    "Script secrets must use non-reserved workspace vault references",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1293,6 +1322,20 @@ pub(crate) async fn canvas_to_flow(
                 )
                 .await?,
             );
+        } else if node_type_str == "script" {
+            let mut config = data
+                .get("config")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            validate_script_canvas_config(&config)?;
+            let object = config
+                .as_object_mut()
+                .ok_or_else(|| ApiError::bad_request("Script node config must be an object"))?;
+            object.insert(
+                "__z8_workspace".into(),
+                serde_json::Value::String(workspace_id.to_string()),
+            );
+            core_node = core_node.with_config(config);
         } else if let Some(config) = data.get("config") {
             if node_type_str == "resonate" {
                 let mut config = config.clone();
@@ -2736,6 +2779,44 @@ mod tests {
             "canvas_edges": [{"source": "n1"}]
         }))
         .is_err());
+    }
+
+    #[test]
+    fn script_nodes_require_valid_configs_and_workspace_vault_refs() {
+        let flow = |config| {
+            json!({
+                "canvas_nodes": [{
+                    "id": "script-node",
+                    "data": { "type": "script", "config": config }
+                }]
+            })
+        };
+        let config = json!({
+            "language": "bash",
+            "source": "printf '{}'",
+            "parametersSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            },
+            "parameters": {},
+            "secretEnv": { "API_TOKEN": "vault:service-token" },
+            "timeoutMs": 1000
+        });
+        assert!(validate_canvas(&flow(config.clone())).is_ok());
+
+        let mut invalid = config.clone();
+        invalid["secretEnv"]["API_TOKEN"] = json!("plain-secret");
+        assert!(validate_canvas(&flow(invalid)).is_err());
+
+        let mut invalid = config.clone();
+        invalid["secretEnv"]["API_TOKEN"] = json!("vault:__integrations/connector/token");
+        assert!(validate_canvas(&flow(invalid)).is_err());
+
+        let mut invalid = config;
+        invalid["source"] = json!("x".repeat(64 * 1024 + 1));
+        assert!(validate_canvas(&flow(invalid)).is_err());
     }
     #[test]
     fn mcp_bearer_token_must_use_a_vault_reference() {

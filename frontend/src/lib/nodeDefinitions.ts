@@ -259,6 +259,31 @@ export const NODE_DEFINITIONS: NodeDefinition[] = [
       timeoutMs: 30_000,
     },
   },
+  {
+    type: "script",
+    label: "Script",
+    category: "process",
+    icon: "Code",
+    description: "Run TypeScript, Python, or Bash in an isolated job",
+    inputs: [{ id: "input", name: "Input", type: "any" }],
+    outputs: [
+      { id: "output", name: "Output", type: "any" },
+      { id: "error", name: "Error", type: "any" },
+    ],
+    defaultConfig: {
+      language: "typescript",
+      source: "",
+      parametersSchema: {
+        type: "object",
+        properties: {},
+        required: [],
+        additionalProperties: false,
+      },
+      parameters: {},
+      secretEnv: {},
+      timeoutMs: 60_000,
+    },
+  },
 
   {
     type: "filter",

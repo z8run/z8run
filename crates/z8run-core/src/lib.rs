@@ -15,6 +15,7 @@ pub mod nodes;
 pub mod openapi;
 pub mod resonate;
 pub mod scheduler;
+pub mod script;
 pub mod utils;
 
 pub use engine::FlowEngine;
