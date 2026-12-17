@@ -561,6 +561,7 @@ pub(crate) mod tests {
     #[derive(Clone, Debug)]
     pub(crate) struct Req {
         pub method: String,
+        pub target: String,
         pub headers: HashMap<String, String>,
         pub body: Value,
     }
@@ -620,11 +621,9 @@ pub(crate) mod tests {
                     }
                     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
                     let mut lines = head.lines();
-                    let method = lines
-                        .next()
-                        .and_then(|l| l.split(' ').next())
-                        .unwrap_or("")
-                        .to_string();
+                    let mut request_line = lines.next().unwrap_or("").split_whitespace();
+                    let method = request_line.next().unwrap_or("").to_string();
+                    let target = request_line.next().unwrap_or("").to_string();
                     let headers = lines
                         .filter_map(|l| l.split_once(':'))
                         .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
@@ -632,6 +631,7 @@ pub(crate) mod tests {
                     let body = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
                     let req = Req {
                         method,
+                        target,
                         headers,
                         body,
                     };

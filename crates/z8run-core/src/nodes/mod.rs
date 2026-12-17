@@ -29,6 +29,7 @@ pub mod loop_node;
 pub mod mapper;
 pub mod mcp;
 pub mod mqtt;
+pub mod openapi;
 pub mod prompt_template;
 pub mod sanitize;
 pub mod structured_output;
@@ -207,5 +208,8 @@ pub async fn register_builtin_nodes(engine: &FlowEngine) {
     // Integration nodes
     engine
         .register_node_type(Arc::new(mcp::McpNodeFactory) as Arc<dyn NodeExecutorFactory>)
+        .await;
+    engine
+        .register_node_type(Arc::new(openapi::OpenApiNodeFactory) as Arc<dyn NodeExecutorFactory>)
         .await;
 }

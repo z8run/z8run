@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { McpToolPicker } from "./McpToolPicker";
 import { NodeTestPanel } from "./NodeTestPanel";
+import { OpenApiOperationPicker } from "./OpenApiOperationPicker";
 
 const STATUS_BADGES: Record<
   NodeStatus,
@@ -268,7 +269,10 @@ function SmartConfigField({
           ? "MCP bearer token"
           : "MCP timeout in milliseconds";
 
-  if (!COMPLEX_FIELDS.has(fieldKey)) {
+  if (
+    !COMPLEX_FIELDS.has(fieldKey) &&
+    !(nodeType === "openapi" && fieldKey === "operation")
+  ) {
     const desc = lookupField(nodeType, fieldKey);
     if (desc) {
       // For vault fields, resolve {provider} in suggestedKeyName
@@ -297,6 +301,26 @@ function SmartConfigField({
         onArgumentsChange={(argumentsValue) =>
           onConfigChange?.("arguments", argumentsValue)
         }
+      />
+    );
+  }
+
+  if (fieldKey === "operation" && nodeType === "openapi") {
+    return (
+      <OpenApiOperationPicker
+        key={nodeId}
+        baseUrl={String(allConfig?.baseUrl ?? "")}
+        operation={value}
+        params={allConfig?.params}
+        onSelect={({ operation, baseUrl, params }) =>
+          onBatchConfigChange?.({
+            operation,
+            params,
+            ...(baseUrl !== undefined ? { baseUrl } : {}),
+          })
+        }
+        onBaseUrlChange={(baseUrl) => onConfigChange?.("baseUrl", baseUrl)}
+        onParamsChange={(params) => onConfigChange?.("params", params)}
       />
     );
   }
@@ -2656,6 +2680,12 @@ export function ConfigPanel() {
             <div className="space-y-2.5">
               {Object.entries(config).map(([key, value]) => {
                 if (nodeType === "mcp" && key === "arguments") return null;
+                if (
+                  nodeType === "openapi" &&
+                  (key === "baseUrl" || key === "params")
+                ) {
+                  return null;
+                }
                 // Hide language field when it's paired with a code field (handled by CodeEditor)
                 if (key === "language" && config.code !== undefined) {
                   return null;

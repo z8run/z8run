@@ -21,7 +21,7 @@ use z8run_core::flow::{Edge, Flow};
 use z8run_core::message::FlowMessage;
 use z8run_core::node::{Node, PortType};
 use z8run_storage::credential_vault::CredentialVault;
-use z8run_storage::repository::{HookRoute, WorkspaceRole};
+use z8run_storage::repository::{HookRoute, NewOpenApiSpec, WorkspaceRole};
 
 static MCP_INSPECTOR_LIMIT: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(4));
@@ -41,6 +41,14 @@ pub fn api_routes() -> Router<Arc<AppState>> {
         .route("/flows/{id}/executions", get(get_executions))
         .route("/flows/import", post(import_flow))
         .route("/mcp/tools", post(list_mcp_tools))
+        .route(
+            "/openapi-specs",
+            get(list_openapi_specs)
+                .post(create_openapi_spec)
+                .layer(axum::extract::DefaultBodyLimit::max(OPENAPI_BODY_LIMIT)),
+        )
+        .route("/openapi-specs/{id}/operations", get(openapi_operations))
+        .route("/openapi-specs/{id}", delete(delete_openapi_spec))
         // Vault
         .route("/vault", get(list_credentials).post(store_credential))
         .route(
@@ -278,7 +286,7 @@ async fn create_flow(
 /// Validates canvas structure and sensitive node configuration before storage.
 ///
 /// Malformed nodes/edges fail with actionable errors instead of degrading at
-/// execution; MCP bearer credentials must be workspace vault references.
+/// execution; MCP and OpenAPI credentials must be workspace vault references.
 fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
     if let Some(nodes) = payload.get("canvas_nodes") {
         let arr = nodes
@@ -325,6 +333,25 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
                     if token == "vault:" {
                         return Err(ApiError::bad_request(
                             "MCP bearerToken vault reference requires a credential key",
+                        ));
+                    }
+                }
+            }
+            if node_type == "openapi" {
+                if let Some(token) = data
+                    .get("config")
+                    .and_then(|config| config.get("auth"))
+                    .and_then(|auth| auth.get("token"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    if !token.is_empty() && !token.starts_with("vault:") {
+                        return Err(ApiError::bad_request(
+                            "OpenAPI auth token must be empty or a workspace vault reference",
+                        ));
+                    }
+                    if token == "vault:" {
+                        return Err(ApiError::bad_request(
+                            "OpenAPI auth token vault reference requires a credential key",
                         ));
                     }
                 }
@@ -705,6 +732,148 @@ fn hook_route_urls(routes: &[HookRoute], flow_id: Uuid) -> Vec<serde_json::Value
             serde_json::json!({ "method": r.method, "path": hook_path })
         })
         .collect()
+}
+
+const OPENAPI_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+fn openapi_summary_json(
+    s: &z8run_storage::repository::OpenApiSpecSummary,
+    operation_count: Option<usize>,
+) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "id": s.id,
+        "name": s.name,
+        "title": s.title,
+        "specVersion": s.spec_version,
+        "createdAt": s.created_at,
+    });
+    if let Some(n) = operation_count {
+        v["operationCount"] = n.into();
+    }
+    v
+}
+
+async fn parse_openapi(
+    spec: serde_json::Value,
+) -> Result<(serde_json::Value, z8run_core::openapi::ParsedSpec), ApiError> {
+    let (spec, parsed) = tokio::task::spawn_blocking(move || {
+        let parsed = z8run_core::openapi::parse_operations(&spec);
+        (spec, parsed)
+    })
+    .await
+    .map_err(|_| ApiError::internal("OpenAPI parser task failed"))?;
+    let parsed = parsed.map_err(|error| ApiError {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        message: error.to_string(),
+    })?;
+    Ok((spec, parsed))
+}
+
+#[derive(serde::Deserialize)]
+struct CreateOpenApiSpecRequest {
+    name: String,
+    spec: serde_json::Value,
+}
+
+/// GET /api/v1/openapi-specs — summaries for any workspace member.
+async fn list_openapi_specs(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let specs = state
+        .workspaces
+        .list_openapi_specs(ctx.workspace_id)
+        .await?;
+    let specs: Vec<_> = specs
+        .iter()
+        .map(|s| openapi_summary_json(s, None))
+        .collect();
+    Ok(Json(serde_json::json!({ "specs": specs })))
+}
+
+/// POST /api/v1/openapi-specs — editor-only; parser failures are 422.
+async fn create_openapi_spec(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
+    Json(req): Json<CreateOpenApiSpecRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    ctx.require_editor()?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(ApiError::bad_request("name must be 1-100 characters"));
+    }
+    if !req.spec.is_object() {
+        return Err(ApiError::bad_request("spec must be a JSON object"));
+    }
+    let (spec, parsed) = parse_openapi(req.spec).await?;
+    let bytes = serde_json::to_vec(&spec).map_err(|e| ApiError::internal(e.to_string()))?;
+    let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    let operation_count = parsed.operations.len();
+    let summary = state
+        .workspaces
+        .create_openapi_spec(NewOpenApiSpec {
+            workspace_id: ctx.workspace_id,
+            name,
+            title: parsed.title,
+            spec_version: parsed.version,
+            spec,
+            sha256,
+            created_by: Some(ctx.user_id),
+        })
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(openapi_summary_json(&summary, Some(operation_count))),
+    ))
+}
+
+/// GET /api/v1/openapi-specs/{id}/operations
+async fn openapi_operations(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let spec = state
+        .workspaces
+        .get_openapi_spec(ctx.workspace_id, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("OpenAPI spec not found"))?;
+    let (_, parsed) = parse_openapi(spec).await?;
+    let operations: Vec<_> = parsed
+        .operations
+        .iter()
+        .map(|o| {
+            serde_json::json!({
+                "operationId": o.operation_id,
+                "method": o.method,
+                "path": o.path,
+                "summary": o.summary,
+                "parameters": o.parameters,
+                "requestBody": o.request_body,
+                "securitySchemes": o.security_schemes,
+            })
+        })
+        .collect();
+    Ok(Json(
+        serde_json::json!({ "servers": parsed.servers, "operations": operations }),
+    ))
+}
+
+/// DELETE /api/v1/openapi-specs/{id} — editor-only.
+async fn delete_openapi_spec(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ctx): axum::Extension<WorkspaceContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ctx.require_editor()?;
+    if !state
+        .workspaces
+        .delete_openapi_spec(ctx.workspace_id, id)
+        .await?
+    {
+        return Err(ApiError::not_found("OpenAPI spec not found"));
+    }
+    Ok(Json(serde_json::json!({ "removed": id })))
 }
 
 #[derive(serde::Deserialize)]

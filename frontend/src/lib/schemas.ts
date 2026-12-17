@@ -284,3 +284,45 @@ export type McpTool = z.infer<typeof McpToolSchema>;
 export const McpToolsResponseSchema = z.looseObject({
   tools: z.array(McpToolSchema),
 });
+
+export const OpenApiSpecSummarySchema = z.looseObject({
+  id: z.string().min(1),
+  name: z.string(),
+  title: z.string().optional(),
+  specVersion: z.string().optional(),
+  createdAt: z.string().optional(),
+  operationCount: z.number().optional(),
+});
+export type OpenApiSpecSummary = z.infer<typeof OpenApiSpecSummarySchema>;
+
+export const OpenApiSpecListSchema = z.looseObject({
+  specs: z.array(OpenApiSpecSummarySchema),
+});
+
+export const OpenApiOperationSchema = z.looseObject({
+  operationId: z.string().min(1),
+  method: z.string().min(1),
+  path: z.string().min(1),
+  summary: z.string().nullish(),
+  parameters: z
+    .array(
+      z.looseObject({
+        name: z.string(),
+        location: z.string(),
+        required: z.boolean().default(false),
+        schema: z.unknown().optional(),
+      }),
+    )
+    .default([]),
+  requestBody: z.unknown().nullish(),
+  securitySchemes: z.array(z.string()).default([]),
+});
+export type OpenApiOperation = z.infer<typeof OpenApiOperationSchema>;
+
+export const OpenApiOperationsResponseSchema = z.looseObject({
+  servers: z.array(z.string()).default([]),
+  operations: z.array(OpenApiOperationSchema),
+});
+export type OpenApiOperationsResponse = z.infer<
+  typeof OpenApiOperationsResponseSchema
+>;

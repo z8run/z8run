@@ -10,8 +10,9 @@ use crate::repository::{
     FlowRepository, FlowWithRevision, GroupMembershipChange, HookRoute, IntegrationIngressContext,
     IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState,
     IntegrationRunStatus, InviteAcceptOutcome, InvitePreview, MembershipSource, NewInvite,
-    UserRecord, UserRepository, Workspace, WorkspaceGroupMapping, WorkspaceHookMatch,
-    WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
+    NewOpenApiSpec, OpenApiSpecSummary, UserRecord, UserRepository, Workspace,
+    WorkspaceGroupMapping, WorkspaceHookMatch, WorkspaceInvite, WorkspaceMember,
+    WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
 };
 use crate::{conflict_or_db, oidc_username, StorageError};
 
@@ -1467,6 +1468,91 @@ impl WorkspaceRepository for SqliteStorage {
         }
         tx.commit().await?;
         Ok(())
+    }
+    async fn create_openapi_spec(
+        &self,
+        new_spec: NewOpenApiSpec,
+    ) -> Result<OpenApiSpecSummary, StorageError> {
+        let id = Uuid::now_v7();
+        let created_at = chrono::Utc::now();
+        sqlx::query(
+            "INSERT INTO workspace_openapi_specs (id, workspace_id, name, title, spec_version, spec, sha256, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(id.to_string())
+        .bind(new_spec.workspace_id.to_string())
+        .bind(&new_spec.name)
+        .bind(&new_spec.title)
+        .bind(&new_spec.spec_version)
+        .bind(new_spec.spec.to_string())
+        .bind(&new_spec.sha256)
+        .bind(new_spec.created_by.map(|user_id| user_id.to_string()))
+        .bind(created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|error| conflict_or_db(error, "OpenAPI spec name already exists in this workspace"))?;
+        Ok(OpenApiSpecSummary {
+            id,
+            name: new_spec.name,
+            title: new_spec.title,
+            spec_version: new_spec.spec_version,
+            created_at,
+        })
+    }
+
+    async fn list_openapi_specs(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<OpenApiSpecSummary>, StorageError> {
+        let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT id, name, title, spec_version, created_at FROM workspace_openapi_specs WHERE workspace_id = ?1 ORDER BY created_at DESC, id DESC",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, name, title, spec_version, created_at)| {
+                Ok(OpenApiSpecSummary {
+                    id: parse_uuid(&id)?,
+                    name,
+                    title,
+                    spec_version,
+                    created_at: parse_ts(&created_at)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn get_openapi_spec(
+        &self,
+        workspace_id: Uuid,
+        spec_id: Uuid,
+    ) -> Result<Option<serde_json::Value>, StorageError> {
+        let spec: Option<String> = sqlx::query_scalar(
+            "SELECT spec FROM workspace_openapi_specs WHERE workspace_id = ?1 AND id = ?2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(spec_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        spec.map(|spec| {
+            serde_json::from_str(&spec)
+                .map_err(|error| StorageError::Serialization(error.to_string()))
+        })
+        .transpose()
+    }
+
+    async fn delete_openapi_spec(
+        &self,
+        workspace_id: Uuid,
+        spec_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        let result =
+            sqlx::query("DELETE FROM workspace_openapi_specs WHERE workspace_id = ?1 AND id = ?2")
+                .bind(workspace_id.to_string())
+                .bind(spec_id.to_string())
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() == 1)
     }
 }
 
@@ -4215,5 +4301,80 @@ mod tests {
         assert!(members
             .iter()
             .any(|m| m.user_id == a && m.role == WorkspaceRole::Editor));
+    }
+    #[tokio::test]
+    async fn openapi_spec_library_is_workspace_scoped() {
+        let storage = memory_storage().await;
+        let owner = user(&storage, "openapi_owner").await;
+        let other_owner = user(&storage, "openapi_other").await;
+        let workspace = personal_workspace_id(owner);
+        let other_workspace = personal_workspace_id(other_owner);
+        let spec = serde_json::json!({
+            "openapi": "3.0.3",
+            "info": {"title": "Pets", "version": "1"},
+            "paths": {}
+        });
+
+        let new_spec = NewOpenApiSpec {
+            workspace_id: workspace,
+            name: "pets".into(),
+            title: "Pets".into(),
+            spec_version: "1".into(),
+            spec: spec.clone(),
+            sha256: "a".repeat(64),
+            created_by: Some(owner),
+        };
+        let saved = storage.create_openapi_spec(new_spec.clone()).await.unwrap();
+        assert_eq!(saved.title, "Pets");
+        assert_eq!(
+            storage.get_openapi_spec(workspace, saved.id).await.unwrap(),
+            Some(spec.clone())
+        );
+        let listed = storage.list_openapi_specs(workspace).await.unwrap();
+        assert_eq!(listed.as_slice(), std::slice::from_ref(&saved));
+        assert!(storage
+            .list_openapi_specs(other_workspace)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(storage
+            .get_openapi_spec(other_workspace, saved.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!storage
+            .delete_openapi_spec(other_workspace, saved.id)
+            .await
+            .unwrap());
+
+        assert!(matches!(
+            storage
+                .create_openapi_spec(NewOpenApiSpec {
+                    title: "Duplicate".into(),
+                    spec_version: "2".into(),
+                    sha256: "b".repeat(64),
+                    ..new_spec.clone()
+                })
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+        assert!(storage
+            .delete_openapi_spec(workspace, saved.id)
+            .await
+            .unwrap());
+        assert!(storage
+            .list_openapi_specs(workspace)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(storage
+            .create_openapi_spec(NewOpenApiSpec {
+                workspace_id: other_workspace,
+                title: "Other workspace".into(),
+                created_by: Some(other_owner),
+                ..new_spec
+            })
+            .await
+            .is_ok());
     }
 }

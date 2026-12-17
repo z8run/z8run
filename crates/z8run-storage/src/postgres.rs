@@ -10,8 +10,9 @@ use crate::repository::{
     FlowRepository, FlowWithRevision, GroupMembershipChange, HookRoute, IntegrationIngressContext,
     IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState,
     IntegrationRunStatus, InviteAcceptOutcome, InvitePreview, MembershipSource, NewInvite,
-    UserRecord, UserRepository, Workspace, WorkspaceGroupMapping, WorkspaceHookMatch,
-    WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
+    NewOpenApiSpec, OpenApiSpecSummary, UserRecord, UserRepository, Workspace,
+    WorkspaceGroupMapping, WorkspaceHookMatch, WorkspaceInvite, WorkspaceMember,
+    WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
 };
 use crate::{conflict_or_db, oidc_username, StorageError};
 
@@ -1432,6 +1433,93 @@ impl WorkspaceRepository for PgStorage {
         }
         tx.commit().await?;
         Ok(())
+    }
+    async fn create_openapi_spec(
+        &self,
+        new_spec: NewOpenApiSpec,
+    ) -> Result<OpenApiSpecSummary, StorageError> {
+        let id = Uuid::now_v7();
+        let created_at = chrono::Utc::now();
+        sqlx::query(
+            "INSERT INTO workspace_openapi_specs (id, workspace_id, name, title, spec_version, spec, sha256, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(id.to_string())
+        .bind(new_spec.workspace_id.to_string())
+        .bind(&new_spec.name)
+        .bind(&new_spec.title)
+        .bind(&new_spec.spec_version)
+        .bind(&new_spec.spec)
+        .bind(&new_spec.sha256)
+        .bind(new_spec.created_by.map(|user_id| user_id.to_string()))
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| conflict_or_db(error, "OpenAPI spec name already exists in this workspace"))?;
+        Ok(OpenApiSpecSummary {
+            id,
+            name: new_spec.name,
+            title: new_spec.title,
+            spec_version: new_spec.spec_version,
+            created_at,
+        })
+    }
+
+    async fn list_openapi_specs(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<OpenApiSpecSummary>, StorageError> {
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            chrono::DateTime<chrono::Utc>,
+        )> = sqlx::query_as(
+            "SELECT id, name, title, spec_version, created_at FROM workspace_openapi_specs WHERE workspace_id = $1 ORDER BY created_at DESC, id DESC",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, name, title, spec_version, created_at)| {
+                Ok(OpenApiSpecSummary {
+                    id: parse_uuid(&id)?,
+                    name,
+                    title,
+                    spec_version,
+                    created_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn get_openapi_spec(
+        &self,
+        workspace_id: Uuid,
+        spec_id: Uuid,
+    ) -> Result<Option<serde_json::Value>, StorageError> {
+        let spec: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT spec FROM workspace_openapi_specs WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(spec_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(spec)
+    }
+
+    async fn delete_openapi_spec(
+        &self,
+        workspace_id: Uuid,
+        spec_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        let result =
+            sqlx::query("DELETE FROM workspace_openapi_specs WHERE workspace_id = $1 AND id = $2")
+                .bind(workspace_id.to_string())
+                .bind(spec_id.to_string())
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() == 1)
     }
 }
 

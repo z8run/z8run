@@ -831,6 +831,23 @@ export const FIELD_REGISTRY: Record<FieldKey, FieldDescriptor> = {
     rows: 8,
     placeholder: "{}",
   },
+  "openapi:operation": {
+    type: "text",
+    placeholder: "Select an operation",
+  },
+  "openapi:bodyPath": {
+    type: "text",
+    mono: true,
+    placeholder: "body (empty = no body, . = whole payload)",
+  },
+  "openapi:timeoutMs": {
+    type: "number-unit",
+    defaultValue: 30_000,
+    min: 1,
+    max: 300_000,
+    step: 1_000,
+    unit: "ms",
+  },
   "mcp:timeoutMs": {
     type: "number-unit",
     defaultValue: 30_000,

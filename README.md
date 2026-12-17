@@ -172,7 +172,7 @@ z8run is organized as a Rust workspace with focused crates:
 ```
 z8run/
 ├── crates/
-│   ├── z8run-core       # Flow engine, DAG validation, scheduler, 40 built-in nodes
+│   ├── z8run-core       # Flow engine, DAG validation, scheduler, 41 built-in nodes
 │   ├── z8run-storage    # SQLite / PostgreSQL persistence layer
 │   ├── z8run-runtime    # WASM plugin sandbox (wasmtime)
 │   └── z8run-api        # REST + WebSocket server (Axum)
@@ -281,10 +281,16 @@ outbound (egress) policy for flows, database node limits and webhook limits.
 | `POST` | `/api/v1/flows/{id}/start` | Start flow execution |
 | `POST` | `/api/v1/flows/{id}/stop` | Stop flow execution |
 | `POST` | `/api/v1/mcp/tools` | Discover MCP tools for the active workspace; editor/owner only; does not invoke tools |
+| `GET` | `/api/v1/openapi-specs` | List OpenAPI specs in the active workspace |
+| `POST` | `/api/v1/openapi-specs` | Import an OpenAPI JSON spec (2 MiB maximum; editor/owner only) |
+| `GET` | `/api/v1/openapi-specs/{id}/operations` | Read a workspace spec's operations |
+| `DELETE` | `/api/v1/openapi-specs/{id}` | Delete a workspace spec (editor/owner only) |
 
 Flow updates must send the `expected_revision` returned by the latest list/detail response. A stale save returns `409` with `current_revision` and `updated_by`.
 
 MCP discovery accepts `{ "serverUrl": "https://…", "bearerToken": "vault:<key>" }`; an optional bearer token may also be supplied directly by API clients. The editor stores credentials as workspace vault references; endpoint URLs with userinfo are rejected. Discovery is capped at 1,000 tools and 1 MiB of tool-list response data.
+
+OpenAPI imports accept JSON only, with a 2 MiB upload limit and a 2,000-operation parser limit. Parser expansion is capped at 200 parameters per list and operation, 20,000 materialized parameter instances, and 8 MiB estimated output. Specs are workspace-scoped; nodes keep operation snapshots so library edits do not change saved flows. Credentials use workspace vault references; remote `$ref` values are never fetched, and OpenAPI requests do not follow redirects.
 
 ### WebSocket
 
@@ -292,7 +298,7 @@ Connect to `ws://localhost:7700/ws/engine` to receive execution events as JSON m
 
 ## Built-in Nodes
 
-z8run ships with 40 built-in nodes (the authoritative list is the `register_node_type(...)` calls in `crates/z8run-core/src/nodes/mod.rs`):
+z8run ships with 41 built-in nodes (the authoritative list is the `register_node_type(...)` calls in `crates/z8run-core/src/nodes/mod.rs`):
 
 | Category | Nodes |
 |---|---|
@@ -314,7 +320,7 @@ z8run ships with 40 built-in nodes (the authoritative list is the `register_node
 - [x] REST API (Axum 0.8)
 - [x] SQLite / PostgreSQL persistence
 - [x] Visual node editor (React Flow + Zustand + Tailwind)
-- [x] 40 built-in nodes (HTTP In/Out/Request, MCP Tool, Debug, Function, Switch, Filter, Delay, Timer, Webhook, JSON Transform, Database, MQTT, CSV, Aggregator, Batch, Mapper, Sanitize, If/Else, Loop, triggers + 12 AI nodes)
+- [x] 41 built-in nodes (HTTP In/Out/Request, MCP Tool, OpenAPI Operation, Debug, Function, Switch, Filter, Delay, Timer, Webhook, JSON Transform, Database, MQTT, CSV, Aggregator, Batch, Mapper, Sanitize, If/Else, Loop, triggers + 12 AI nodes)
 - [x] Real-time WebSocket execution events
 - [x] Namespaced hook routes (`/hook/{flow_id}/{path}`)
 - [x] Smart config UI (dropdowns, password fields, code editors)

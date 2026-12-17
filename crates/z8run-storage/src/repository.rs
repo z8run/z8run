@@ -205,6 +205,27 @@ pub enum InviteAcceptOutcome {
     AlreadyMember,
 }
 
+/// Metadata returned for a workspace OpenAPI spec; the full JSON stays in storage.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OpenApiSpecSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub title: String,
+    pub spec_version: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Input for storing a workspace OpenAPI specification.
+#[derive(Debug, Clone)]
+pub struct NewOpenApiSpec {
+    pub workspace_id: Uuid,
+    pub name: String,
+    pub title: String,
+    pub spec_version: String,
+    pub spec: serde_json::Value,
+    pub sha256: String,
+    pub created_by: Option<Uuid>,
+}
 /// Workspace and membership persistence. Callers must authorize against
 /// `get_workspace_role` (live membership); the `*_in_workspace` methods trust
 /// the `workspace_id` they are given.
@@ -325,6 +346,32 @@ pub trait WorkspaceRepository: Send + Sync {
         user_email: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<InviteAcceptOutcome, StorageError>;
+    /// Stores a parsed OpenAPI spec. `Conflict` when the name already exists
+    /// within the workspace.
+    async fn create_openapi_spec(
+        &self,
+        new_spec: NewOpenApiSpec,
+    ) -> Result<OpenApiSpecSummary, StorageError>;
+
+    /// Lists only the summaries of specs in the workspace, newest first.
+    async fn list_openapi_specs(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Vec<OpenApiSpecSummary>, StorageError>;
+
+    /// Loads a full spec only when it belongs to the workspace.
+    async fn get_openapi_spec(
+        &self,
+        workspace_id: Uuid,
+        spec_id: Uuid,
+    ) -> Result<Option<serde_json::Value>, StorageError>;
+
+    /// Deletes a spec in the workspace; returns false when it does not exist.
+    async fn delete_openapi_spec(
+        &self,
+        workspace_id: Uuid,
+        spec_id: Uuid,
+    ) -> Result<bool, StorageError>;
 }
 
 /// A stored flow paired with its optimistic-concurrency metadata.

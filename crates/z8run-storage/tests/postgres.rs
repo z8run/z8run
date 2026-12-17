@@ -12,8 +12,8 @@ use z8run_storage::migration::{
 use z8run_storage::postgres::PgStorage;
 use z8run_storage::repository::{
     personal_workspace_id, ExecutionRepository, FlowRepository, HookRoute, IntegrationKeyState,
-    IntegrationReceiptOutcome, IntegrationRunState, InviteAcceptOutcome, NewInvite, UserRecord,
-    UserRepository, WorkspaceHookMatch, WorkspaceRepository, WorkspaceRole,
+    IntegrationReceiptOutcome, IntegrationRunState, InviteAcceptOutcome, NewInvite, NewOpenApiSpec,
+    UserRecord, UserRepository, WorkspaceHookMatch, WorkspaceRepository, WorkspaceRole,
 };
 use z8run_storage::StorageError;
 
@@ -1632,4 +1632,70 @@ async fn workspace_invite_lifecycle() {
     assert!(members
         .iter()
         .any(|m| m.user_id == a && m.role == WorkspaceRole::Editor));
+}
+#[tokio::test]
+async fn openapi_spec_library_is_workspace_scoped() {
+    let pg = pg_or_skip!();
+    let owner_id = owner(&pg).await;
+    let other_owner = owner(&pg).await;
+    let workspace = personal_workspace_id(owner_id);
+    let other_workspace = personal_workspace_id(other_owner);
+    let spec = serde_json::json!({
+        "openapi": "3.0.3",
+        "info": {"title": "Pets", "version": "1"},
+        "paths": {}
+    });
+
+    let new_spec = NewOpenApiSpec {
+        workspace_id: workspace,
+        name: "pets".into(),
+        title: "Pets".into(),
+        spec_version: "1".into(),
+        spec: spec.clone(),
+        sha256: "a".repeat(64),
+        created_by: Some(owner_id),
+    };
+    let saved = pg.create_openapi_spec(new_spec.clone()).await.unwrap();
+    assert_eq!(saved.title, "Pets");
+    assert_eq!(
+        pg.get_openapi_spec(workspace, saved.id).await.unwrap(),
+        Some(spec.clone())
+    );
+    let listed = pg.list_openapi_specs(workspace).await.unwrap();
+    assert_eq!(listed.as_slice(), std::slice::from_ref(&saved));
+    assert!(pg
+        .list_openapi_specs(other_workspace)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(pg
+        .get_openapi_spec(other_workspace, saved.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!pg
+        .delete_openapi_spec(other_workspace, saved.id)
+        .await
+        .unwrap());
+    assert!(matches!(
+        pg.create_openapi_spec(NewOpenApiSpec {
+            title: "Duplicate".into(),
+            spec_version: "2".into(),
+            sha256: "b".repeat(64),
+            ..new_spec.clone()
+        })
+        .await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(pg.delete_openapi_spec(workspace, saved.id).await.unwrap());
+    assert!(pg.list_openapi_specs(workspace).await.unwrap().is_empty());
+    assert!(pg
+        .create_openapi_spec(NewOpenApiSpec {
+            workspace_id: other_workspace,
+            title: "Other workspace".into(),
+            created_by: Some(other_owner),
+            ..new_spec
+        })
+        .await
+        .is_ok());
 }

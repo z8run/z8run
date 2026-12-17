@@ -215,6 +215,27 @@ export const NODE_DEFINITIONS: NodeDefinition[] = [
     },
   },
   {
+    type: "openapi",
+    label: "OpenAPI Operation",
+    category: "process",
+    icon: "Plug",
+    description: "Call an operation from an imported OpenAPI 3.x spec",
+    inputs: [{ id: "input", name: "Input", type: "any" }],
+    outputs: [
+      { id: "output", name: "Output", type: "any" },
+      { id: "error", name: "Error", type: "any" },
+    ],
+    defaultConfig: {
+      name: "OpenAPI Operation",
+      baseUrl: "",
+      operation: "",
+      params: {},
+      bodyPath: "",
+      auth: { type: "none", token: "", name: "" },
+      timeoutMs: 30_000,
+    },
+  },
+  {
     type: "filter",
     label: "Filter",
     category: "process",

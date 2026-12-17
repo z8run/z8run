@@ -1,0 +1,86 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Pet Store",
+    "version": "1.0.0"
+  },
+  "servers": [
+    { "url": "https://pets.example.test/v1" }
+  ],
+  "paths": {
+    "/pets/{petId}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/PetId" }
+      ],
+      "get": {
+        "operationId": "getPet",
+        "summary": "Get a pet",
+        "parameters": [
+          {
+            "name": "locale",
+            "in": "query",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "schema": { "$ref": "https://example.test/schemas/filter.json" }
+          },
+          {
+            "name": "X-Trace",
+            "in": "header",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": { "200": { "description": "OK" } }
+      },
+      "delete": {
+        "summary": "Delete a pet",
+        "responses": { "204": { "description": "Deleted" } }
+      }
+    },
+    "/pets": {
+      "post": {
+        "operationId": "createPet",
+        "requestBody": { "$ref": "#/components/requestBodies/PetInput" },
+        "security": [{ "apiKey": [] }],
+        "responses": { "201": { "description": "Created" } }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "PetId": {
+        "name": "petId",
+        "in": "path",
+        "required": true,
+        "description": "Pet identifier",
+        "schema": { "type": "string" }
+      }
+    },
+    "requestBodies": {
+      "PetInput": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Pet" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Pet": {
+        "type": "object",
+        "properties": { "name": { "type": "string" } }
+      }
+    },
+    "securitySchemes": {
+      "apiKey": { "type": "apiKey", "in": "header", "name": "X-API-Key" }
+    }
+  }
+}

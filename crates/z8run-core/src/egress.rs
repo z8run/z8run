@@ -423,10 +423,16 @@ static CLIENT: LazyLock<EgressClient> = LazyLock::new(|| {
     }
     EgressClient::new(policy)
 });
+static CLIENT_NO_REDIRECTS: LazyLock<EgressClient> =
+    LazyLock::new(|| EgressClient::new_no_redirects(client().policy().clone()));
 
 /// The process-wide client, configured from the environment on first use.
 pub fn client() -> &'static EgressClient {
     &CLIENT
+}
+/// Process-wide egress client for credentialed requests that must not follow redirects.
+pub fn client_no_redirects() -> &'static EgressClient {
+    &CLIENT_NO_REDIRECTS
 }
 
 /// Formats a request error with its causes, so a refusal by the resolver

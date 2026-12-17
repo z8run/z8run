@@ -1654,6 +1654,114 @@ async fn sqlite_v13_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), Stora
     sqlx::query("COMMIT").execute(&mut *conn).await?;
     Ok(())
 }
+/// PostgreSQL V14: workspace-scoped OpenAPI specs.
+pub const PG_MIGRATION_V14: &str = r#"
+CREATE TABLE workspace_openapi_specs (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    spec_version TEXT NOT NULL,
+    spec JSONB NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    UNIQUE (workspace_id, name)
+);
+
+CREATE INDEX idx_workspace_openapi_specs_created_by ON workspace_openapi_specs(created_by);
+"#;
+
+/// SQLite V14: workspace-scoped OpenAPI specs.
+pub const SQLITE_MIGRATION_V14: &str = r#"
+CREATE TABLE workspace_openapi_specs (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    spec_version TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (workspace_id, name)
+);
+
+CREATE INDEX idx_workspace_openapi_specs_created_by ON workspace_openapi_specs(created_by);
+"#;
+
+/// Advisory lock key serializing concurrent PostgreSQL V14 runs.
+const PG_V14_LOCK: i64 = 0x7a38_7275_6e3e;
+
+/// Applies PostgreSQL V14 schema and its version row atomically.
+async fn apply_pg_v14(pool: &sqlx::PgPool) -> Result<(), StorageError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(PG_V14_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let applied: Option<(i32,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 14")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if applied.is_some() {
+        tx.rollback().await?;
+        return Ok(());
+    }
+    for stmt in &split_statements(PG_MIGRATION_V14) {
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StorageError::Migration(format!("V14 failed: {e}")))?;
+    }
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (14, NOW())")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Applies SQLite V14 on one connection so schema and version commit together.
+async fn apply_sqlite_v14(pool: &sqlx::SqlitePool) -> Result<(), StorageError> {
+    let mut conn = pool.acquire().await?;
+    let applied: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 14")
+            .fetch_optional(&mut *conn)
+            .await?;
+    if applied.is_some() {
+        return Ok(());
+    }
+    let outcome = sqlite_v14_in_tx(&mut conn).await;
+    if outcome.is_err() && sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+        conn.close_on_drop();
+    }
+    outcome
+}
+
+async fn sqlite_v14_in_tx(conn: &mut sqlx::SqliteConnection) -> Result<(), StorageError> {
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let applied: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 14")
+            .fetch_optional(&mut *conn)
+            .await?;
+    if applied.is_some() {
+        sqlx::query("ROLLBACK").execute(&mut *conn).await?;
+        return Ok(());
+    }
+    for stmt in &split_statements(SQLITE_MIGRATION_V14) {
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| StorageError::Migration(format!("V14 failed: {e}")))?;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (14, ?1)")
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("COMMIT").execute(&mut *conn).await?;
+    Ok(())
+}
 
 /// Advisory lock key serializing concurrent PostgreSQL V9 runs.
 const PG_V9_LOCK: i64 = 0x7a38_7275_6e39;
@@ -1909,6 +2017,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
     apply_pg_v11(pool).await?;
     apply_pg_v12(pool).await?;
     apply_pg_v13(pool).await?;
+    apply_pg_v14(pool).await?;
 
     Ok(())
 }
@@ -2068,6 +2177,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
     apply_sqlite_v11(pool).await?;
     apply_sqlite_v12(pool).await?;
     apply_sqlite_v13(pool).await?;
+    apply_sqlite_v14(pool).await?;
 
     Ok(())
 }
@@ -2089,7 +2199,7 @@ mod integration_schema_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
 
         for table in [
             "integration_accounts",
@@ -2098,6 +2208,7 @@ mod integration_schema_tests {
             "integration_nonces",
             "integration_receipts",
             "integration_runs",
+            "workspace_openapi_specs",
         ] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",

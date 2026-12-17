@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod message;
 pub mod node;
 pub mod nodes;
+pub mod openapi;
 pub mod scheduler;
 pub mod utils;
 
