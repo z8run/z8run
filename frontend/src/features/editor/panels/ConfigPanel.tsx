@@ -17,6 +17,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Circle,
+  Clock3,
   Loader2,
   Plus,
   Settings,
@@ -43,6 +44,11 @@ const STATUS_BADGES: Record<
 > = {
   idle: { label: "Idle", color: "text-slate-500", Icon: Circle },
   running: { label: "Running", color: "text-blue-400", Icon: Loader2 },
+  waiting_external: {
+    label: "Waiting for external task",
+    color: "text-amber-400",
+    Icon: Clock3,
+  },
   success: { label: "Success", color: "text-green-400", Icon: CheckCircle2 },
   error: { label: "Error", color: "text-red-400", Icon: AlertCircle },
   disabled: { label: "Disabled", color: "text-slate-600", Icon: Circle },
@@ -390,15 +396,17 @@ function SmartConfigField({
           : fieldKey === "bearerToken"
             ? "MCP bearer token"
             : "MCP timeout in milliseconds"
-        : nodeType === "resonate"
-          ? `Resonate ${humanizeKey(fieldKey).toLowerCase()}`
-          : nodeType === "zen_decision"
-            ? `ZEN decision ${humanizeKey(fieldKey).toLowerCase()}`
-            : nodeType === "duckle"
-              ? `Duckle ${humanizeKey(fieldKey).toLowerCase()}`
-              : nodeType === "webhook-trigger"
-                ? `Webhook ${humanizeKey(fieldKey).toLowerCase()}`
-                : undefined;
+        : nodeType === "flyte2"
+          ? `Flyte 2 ${humanizeKey(fieldKey).toLowerCase()}`
+          : nodeType === "resonate"
+            ? `Resonate ${humanizeKey(fieldKey).toLowerCase()}`
+            : nodeType === "zen_decision"
+              ? `ZEN decision ${humanizeKey(fieldKey).toLowerCase()}`
+              : nodeType === "duckle"
+                ? `Duckle ${humanizeKey(fieldKey).toLowerCase()}`
+                : nodeType === "webhook-trigger"
+                  ? `Webhook ${humanizeKey(fieldKey).toLowerCase()}`
+                  : undefined;
 
   if (nodeType === "duckle" && fieldKey === "params") {
     const descriptor = lookupField(nodeType, fieldKey);

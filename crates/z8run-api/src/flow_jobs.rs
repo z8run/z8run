@@ -3,6 +3,8 @@
 use chrono::{DateTime, Duration as ChronoDuration, LocalResult, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
+use serde::Deserialize;
+use serde_json::Value;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,9 +12,12 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tracing::warn;
 use uuid::Uuid;
-use z8run_core::engine::ExecutionOutcome;
+use z8run_core::engine::{ExecutionOutcome, FlowExecutionCheckpoint};
+use z8run_core::flyte2::{Flyte2Gateway, FlyteRunOutcome, FlyteRunResult};
 use z8run_core::message::FlowMessage;
-use z8run_storage::repository::{FlowJobClaim, FlowJobState, FlowSchedule, NewFlowJob};
+use z8run_storage::repository::{
+    EncryptedFlowCheckpoint, FlowJobClaim, FlowJobState, FlowSchedule, NewFlowJob,
+};
 
 use crate::routes;
 use crate::state::AppState;
@@ -22,11 +27,12 @@ const LEASE_REFRESH: Duration = Duration::from_secs(5);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(15);
 const JOB_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SCHEDULER_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Starts the queue worker and scheduler after all node executors are registered.
-pub fn spawn_workers(state: Arc<AppState>) -> [JoinHandle<()>; 2] {
+const MAX_FLYTE_POLL_SECONDS: u32 = 300;
+/// Starts queue, external-wait and scheduler workers after nodes are registered.
+pub fn spawn_workers(state: Arc<AppState>) -> [JoinHandle<()>; 3] {
     [
         tokio::spawn(worker_loop(Arc::clone(&state))),
+        tokio::spawn(waiting_external_loop(Arc::clone(&state))),
         tokio::spawn(scheduler_loop(state)),
     ]
 }
@@ -208,6 +214,218 @@ async fn worker_loop(state: Arc<AppState>) {
     }
 }
 
+async fn waiting_external_loop(state: Arc<AppState>) {
+    let worker_id = Uuid::now_v7().to_string();
+    loop {
+        let now = Utc::now();
+        match state
+            .storage
+            .claim_waiting_external_flow_job(
+                &worker_id,
+                now,
+                now + ChronoDuration::seconds(JOB_LEASE_SECONDS),
+            )
+            .await
+        {
+            Ok(Some(job)) => {
+                process_waiting_external_job(Arc::clone(&state), &worker_id, job).await;
+            }
+            Ok(None) => time::sleep(JOB_POLL_INTERVAL).await,
+            Err(_) => {
+                warn!("External-wait worker could not claim a flow job");
+                time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FlyteWaitToken {
+    run_id: String,
+    poll_seconds: u32,
+    max_wait_at: DateTime<Utc>,
+    next_poll_at: DateTime<Utc>,
+}
+
+fn parse_flyte_wait_token(token: &Value) -> Result<FlyteWaitToken, String> {
+    let wait: FlyteWaitToken = serde_json::from_value(token.clone())
+        .map_err(|_| "invalid persisted Flyte wait token".to_string())?;
+    if wait.run_id.trim().is_empty() || !(1..=MAX_FLYTE_POLL_SECONDS).contains(&wait.poll_seconds) {
+        return Err("invalid persisted Flyte wait token".into());
+    }
+    Ok(wait)
+}
+
+pub(crate) fn checkpoint_next_poll_at(
+    checkpoint: &FlowExecutionCheckpoint,
+) -> Result<DateTime<Utc>, String> {
+    checkpoint
+        .suspended
+        .iter()
+        .map(|call| {
+            let wait = parse_flyte_wait_token(&call.token)?;
+            Ok(wait.next_poll_at.min(wait.max_wait_at))
+        })
+        .collect::<Result<Vec<_>, String>>()?
+        .into_iter()
+        .min()
+        .ok_or_else(|| "suspended checkpoint has no external calls".into())
+}
+
+async fn process_waiting_external_job(state: Arc<AppState>, worker_id: &str, job: FlowJobClaim) {
+    let Some(encrypted) = job.checkpoint.as_ref() else {
+        finish_waiting_job(&state, worker_id, &job, "encrypted checkpoint is missing").await;
+        return;
+    };
+    let mut checkpoint = match open_checkpoint(&state, &job, encrypted) {
+        Ok(checkpoint) => checkpoint,
+        Err(_) => {
+            finish_waiting_job(
+                &state,
+                worker_id,
+                &job,
+                "encrypted checkpoint could not be read",
+            )
+            .await;
+            return;
+        }
+    };
+
+    if checkpoint.suspended.is_empty() {
+        queue_resume(&state, worker_id, &job, &checkpoint).await;
+        return;
+    }
+    let waits = match checkpoint
+        .suspended
+        .iter()
+        .map(|call| parse_flyte_wait_token(&call.token))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(waits) => waits,
+        Err(_) => {
+            finish_waiting_job(
+                &state,
+                worker_id,
+                &job,
+                "persisted Flyte wait token is invalid",
+            )
+            .await;
+            return;
+        }
+    };
+    let Some((index, wait)) = waits
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, wait)| wait.next_poll_at.min(wait.max_wait_at))
+    else {
+        finish_waiting_job(
+            &state,
+            worker_id,
+            &job,
+            "suspended checkpoint has no external calls",
+        )
+        .await;
+        return;
+    };
+    let call = checkpoint.suspended[index].clone();
+    let now = Utc::now();
+    let result = if wait.max_wait_at <= now {
+        Some(max_wait_result(wait))
+    } else if wait.next_poll_at > now {
+        None
+    } else {
+        match state
+            .flyte2_gateway
+            .get_run_details(job.workspace_id, &wait.run_id)
+            .await
+        {
+            Ok(result) if result.outcome != FlyteRunOutcome::Pending => Some(result),
+            Ok(_) | Err(_) if Utc::now() >= wait.max_wait_at => Some(max_wait_result(wait)),
+            Ok(_) | Err(_) => {
+                update_next_poll(&mut checkpoint, index, wait, Utc::now());
+                defer_checkpoint(&state, worker_id, &job, &checkpoint).await;
+                return;
+            }
+        }
+    };
+
+    let Some(result) = result else {
+        defer_checkpoint(&state, worker_id, &job, &checkpoint).await;
+        return;
+    };
+    let (mut flow, id_map) = match routes::canvas_to_flow(
+        &job.snapshot,
+        job.workspace_id,
+        state.vault.as_ref(),
+        &state.plugin_nodes(),
+    )
+    .await
+    {
+        Ok(flow) => flow,
+        Err(_) => {
+            finish_waiting_job(
+                &state,
+                worker_id,
+                &job,
+                "flow snapshot could not be resumed",
+            )
+            .await;
+            return;
+        }
+    };
+    if let Some(canvas_id) = job.trigger_node_id.as_deref() {
+        let Some(trigger_id) = id_map.get(canvas_id).copied() else {
+            finish_waiting_job(
+                &state,
+                worker_id,
+                &job,
+                "scheduled trigger is missing from snapshot",
+            )
+            .await;
+            return;
+        };
+        routes::restrict_to_trigger(&mut flow, trigger_id);
+    }
+    let outputs =
+        z8run_core::nodes::flyte2::resume_output_messages(&call.input, call.node_id, &result);
+    if !checkpoint.resolve_suspension(&flow, call.node_id, call.input.id, outputs) {
+        finish_waiting_job(
+            &state,
+            worker_id,
+            &job,
+            "Flyte checkpoint invocation could not be resolved",
+        )
+        .await;
+        return;
+    }
+    if checkpoint.suspended.is_empty() {
+        queue_resume(&state, worker_id, &job, &checkpoint).await;
+    } else {
+        defer_checkpoint(&state, worker_id, &job, &checkpoint).await;
+    }
+}
+
+fn max_wait_result(wait: &FlyteWaitToken) -> FlyteRunResult {
+    FlyteRunResult {
+        run_id: wait.run_id.clone(),
+        phase: "MAX_WAIT_EXCEEDED".into(),
+        outcome: FlyteRunOutcome::Failed,
+        output_uri: None,
+        poll_seconds: wait.poll_seconds,
+        max_wait_at: wait.max_wait_at,
+    }
+}
+
+fn update_next_poll(
+    checkpoint: &mut FlowExecutionCheckpoint,
+    index: usize,
+    wait: &FlyteWaitToken,
+    now: DateTime<Utc>,
+) {
+    let next_poll_at = now + ChronoDuration::seconds(i64::from(wait.poll_seconds));
+    checkpoint.suspended[index].token["next_poll_at"] = Value::String(next_poll_at.to_rfc3339());
+}
+
 async fn process_claimed_job(state: Arc<AppState>, worker_id: &str, job: FlowJobClaim) {
     let job_id = job.job_id;
     match state
@@ -289,6 +507,9 @@ async fn process_claimed_job(state: Arc<AppState>, worker_id: &str, job: FlowJob
             )
             .await
         }
+        Ok(ExecutionOutcome::Suspended(checkpoint)) => {
+            suspend_job(&state, worker_id, job_id, job.workspace_id, &checkpoint).await
+        }
         Ok(ExecutionOutcome::Failed(_)) | Err(_) => {
             finalize_job(
                 &state,
@@ -332,11 +553,230 @@ async fn execute_job(
         }
         None => None,
     };
-    state
-        .engine
-        .execute_and_wait(flow, trigger, job.trace_id)
+    if let Some(encrypted) = job.checkpoint.as_ref() {
+        let checkpoint = open_checkpoint(state, job, encrypted)
+            .map_err(|_| crate::error::ApiError::internal("Flow checkpoint could not be read"))?;
+        state
+            .engine
+            .execute_resumed_and_wait(flow, job.trace_id, checkpoint)
+            .await
+            .map_err(crate::error::ApiError::from)
+    } else {
+        state
+            .engine
+            .execute_durable_and_wait(flow, trigger, job.trace_id)
+            .await
+            .map_err(crate::error::ApiError::from)
+    }
+}
+
+fn checkpoint_aad(workspace_id: Uuid, job_id: Uuid) -> String {
+    format!("z8run-flow-job-checkpoint:v1:{workspace_id}:{job_id}")
+}
+
+pub(crate) fn seal_checkpoint(
+    state: &AppState,
+    workspace_id: Uuid,
+    job_id: Uuid,
+    checkpoint: &FlowExecutionCheckpoint,
+) -> Result<EncryptedFlowCheckpoint, String> {
+    let plaintext = serde_json::to_vec(checkpoint)
+        .map_err(|_| "flow checkpoint serialization failed".to_string())?;
+    let aad = checkpoint_aad(workspace_id, job_id);
+    let (ciphertext, nonce) = state
+        .checkpoint_crypto
+        .encrypt_with_aad(&plaintext, aad.as_bytes())
+        .map_err(|_| "flow checkpoint encryption failed".to_string())?;
+    Ok(EncryptedFlowCheckpoint { ciphertext, nonce })
+}
+
+fn open_checkpoint(
+    state: &AppState,
+    job: &FlowJobClaim,
+    encrypted: &EncryptedFlowCheckpoint,
+) -> Result<FlowExecutionCheckpoint, String> {
+    let aad = checkpoint_aad(job.workspace_id, job.job_id);
+    let plaintext = state
+        .checkpoint_crypto
+        .decrypt_with_aad(&encrypted.ciphertext, &encrypted.nonce, aad.as_bytes())
+        .map_err(|_| "flow checkpoint decryption failed".to_string())?;
+    serde_json::from_slice(&plaintext).map_err(|_| "flow checkpoint parsing failed".to_string())
+}
+
+async fn suspend_job(
+    state: &AppState,
+    worker_id: &str,
+    job_id: Uuid,
+    workspace_id: Uuid,
+    checkpoint: &FlowExecutionCheckpoint,
+) {
+    if checkpoint.suspended.is_empty() {
+        finalize_job(
+            state,
+            worker_id,
+            job_id,
+            FlowJobState::Failed,
+            Some("empty external-wait checkpoint"),
+        )
+        .await;
+        return;
+    }
+    let next_poll_at = match checkpoint_next_poll_at(checkpoint) {
+        Ok(next_poll_at) => next_poll_at,
+        Err(_) => {
+            finalize_job(
+                state,
+                worker_id,
+                job_id,
+                FlowJobState::Failed,
+                Some("invalid external-wait checkpoint"),
+            )
+            .await;
+            return;
+        }
+    };
+    let encrypted = match seal_checkpoint(state, workspace_id, job_id, checkpoint) {
+        Ok(encrypted) => encrypted,
+        Err(_) => {
+            finalize_job(
+                state,
+                worker_id,
+                job_id,
+                FlowJobState::Failed,
+                Some("flow checkpoint could not be encrypted"),
+            )
+            .await;
+            return;
+        }
+    };
+    match state
+        .storage
+        .suspend_flow_job(job_id, worker_id, encrypted, next_poll_at, Utc::now())
         .await
-        .map_err(crate::error::ApiError::from)
+    {
+        Ok(true) => {}
+        Ok(false) => match state
+            .storage
+            .flow_job_cancel_requested(job_id, worker_id)
+            .await
+        {
+            Ok(true) => {
+                finalize_job(
+                    state,
+                    worker_id,
+                    job_id,
+                    FlowJobState::Stopped,
+                    Some("flow execution stopped"),
+                )
+                .await;
+            }
+            Ok(false) | Err(_) => {
+                warn!(job_id = %job_id, "Flow-job lease expired before suspension was saved");
+            }
+        },
+        Err(_) => warn!(job_id = %job_id, "Could not persist suspended flow checkpoint"),
+    }
+}
+
+async fn queue_resume(
+    state: &AppState,
+    worker_id: &str,
+    job: &FlowJobClaim,
+    checkpoint: &FlowExecutionCheckpoint,
+) {
+    let encrypted = match seal_checkpoint(state, job.workspace_id, job.job_id, checkpoint) {
+        Ok(encrypted) => encrypted,
+        Err(_) => {
+            finish_waiting_job(
+                state,
+                worker_id,
+                job,
+                "flow checkpoint could not be encrypted",
+            )
+            .await;
+            return;
+        }
+    };
+    match state
+        .storage
+        .queue_flow_job_resume(job.job_id, worker_id, encrypted, Utc::now())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(job_id = %job.job_id, "External-wait lease expired before resume was queued")
+        }
+        Err(_) => warn!(job_id = %job.job_id, "Could not queue resumed flow job"),
+    }
+}
+
+async fn defer_checkpoint(
+    state: &AppState,
+    worker_id: &str,
+    job: &FlowJobClaim,
+    checkpoint: &FlowExecutionCheckpoint,
+) {
+    let next_poll_at = match checkpoint_next_poll_at(checkpoint) {
+        Ok(next_poll_at) => next_poll_at,
+        Err(_) => {
+            finish_waiting_job(
+                state,
+                worker_id,
+                job,
+                "persisted Flyte wait token is invalid",
+            )
+            .await;
+            return;
+        }
+    };
+    let encrypted = match seal_checkpoint(state, job.workspace_id, job.job_id, checkpoint) {
+        Ok(encrypted) => encrypted,
+        Err(_) => {
+            finish_waiting_job(
+                state,
+                worker_id,
+                job,
+                "flow checkpoint could not be encrypted",
+            )
+            .await;
+            return;
+        }
+    };
+    match state
+        .storage
+        .defer_waiting_external_flow_job(job.job_id, worker_id, encrypted, next_poll_at, Utc::now())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(job_id = %job.job_id, "External-wait lease expired before poll was deferred")
+        }
+        Err(_) => warn!(job_id = %job.job_id, "Could not defer external-wait poll"),
+    }
+}
+
+async fn finish_waiting_job(state: &AppState, worker_id: &str, job: &FlowJobClaim, error: &str) {
+    let now = Utc::now();
+    match state
+        .storage
+        .finish_waiting_external_flow_job(
+            job.job_id,
+            worker_id,
+            FlowJobState::Failed,
+            now,
+            Some(error),
+            now,
+        )
+        .await
+    {
+        Ok(true) => state
+            .engine
+            .report_durable_error(job.flow_id, job.trace_id, error),
+        Ok(false) => {
+            warn!(job_id = %job.job_id, "External-wait lease expired before failure was saved")
+        }
+        Err(_) => warn!(job_id = %job.job_id, "Could not finalize failed external-wait job"),
+    }
 }
 
 async fn finalize_job(
@@ -501,5 +941,247 @@ mod tests {
                 .unwrap()
                 .to_utc()
         );
+    }
+    #[derive(Clone)]
+    struct FakeFlyte {
+        create_calls: Arc<std::sync::atomic::AtomicUsize>,
+        detail_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn fake_create_run(
+        axum::extract::State(fake): axum::extract::State<FakeFlyte>,
+    ) -> axum::Json<serde_json::Value> {
+        fake.create_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        axum::Json(serde_json::json!({
+            "run": {"action": {"status": {"phase": "ACTION_PHASE_QUEUED"}}}
+        }))
+    }
+
+    async fn fake_get_run_details(
+        axum::extract::State(fake): axum::extract::State<FakeFlyte>,
+    ) -> axum::Json<serde_json::Value> {
+        let call = fake
+            .detail_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let phase = if call == 0 {
+            "ACTION_PHASE_QUEUED"
+        } else {
+            "ACTION_PHASE_SUCCEEDED"
+        };
+        axum::Json(serde_json::json!({
+            "details": {
+                "action": {
+                    "status": {"phase": phase},
+                    "attempts": [{"outputs": {"outputUri": "s3://flyte-output/result"}}]
+                }
+            }
+        }))
+    }
+
+    fn worker_state(
+        storage: Arc<z8run_storage::sqlite::SqliteStorage>,
+        vault: Arc<z8run_storage::credential_vault::SqliteCredentialVault>,
+    ) -> Arc<AppState> {
+        let mut state = AppState::new(
+            storage.clone(),
+            storage.clone(),
+            storage.clone(),
+            storage,
+            vault,
+            crate::state::AppStateConfig {
+                jwt_secret: "durable-flyte-test-jwt-key".into(),
+                port: 0,
+                cluster: None,
+            },
+        );
+        state.flyte2_gateway = Arc::new(crate::flyte2::ApiFlyte2Gateway::with_client(
+            Arc::clone(&state.storage),
+            Arc::clone(&state.vault),
+            Arc::new(z8run_core::egress::EgressClient::new_no_redirects(
+                z8run_core::egress::EgressPolicy::permissive(),
+            )),
+        ));
+        Arc::new(state)
+    }
+
+    #[tokio::test]
+    async fn waiting_flyte_job_resumes_after_restart_without_resubmitting_create_run() {
+        use axum::routing::post;
+        use std::sync::atomic::AtomicUsize;
+        use z8run_core::flow::Flow;
+        use z8run_storage::credential_vault::{CredentialVault, SqliteCredentialVault};
+        use z8run_storage::repository::{
+            personal_workspace_id, FlowRepository, NewFlowJob, UserRecord, UserRepository,
+        };
+        use z8run_storage::sqlite::SqliteStorage;
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let storage = Arc::new(SqliteStorage::from_pool(pool.clone()));
+        storage.migrate().await.unwrap();
+        let vault = Arc::new(SqliteCredentialVault::new(
+            pool,
+            "durable-flyte-test-vault-key",
+        ));
+        let owner_id = Uuid::now_v7();
+        storage
+            .create_user(&UserRecord {
+                id: owner_id,
+                email: format!("{owner_id}@example.test"),
+                username: format!("user-{}", owner_id.simple()),
+                password_hash: "unused".into(),
+                roles: vec!["user".into()],
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let workspace_id = personal_workspace_id(owner_id);
+
+        let fake = FakeFlyte {
+            create_calls: Arc::new(AtomicUsize::new(0)),
+            detail_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route(
+                "/flyteidl2.workflow.RunService/CreateRun",
+                post(fake_create_run),
+            )
+            .route(
+                "/flyteidl2.workflow.RunService/GetRunDetails",
+                post(fake_get_run_details),
+            )
+            .with_state(fake.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut snapshot = Flow::new("durable Flyte restart");
+        snapshot.metadata.positions.insert(
+            "canvas_nodes".into(),
+            serde_json::json!([{
+                "id": "flyte-node",
+                "data": {
+                    "type": "flyte2",
+                    "label": "Flyte task",
+                    "config": {
+                        "serverUrl": server_url,
+                        "bearerToken": "vault:flyte-token",
+                        "org": "acme",
+                        "project": "analytics",
+                        "domain": "development",
+                        "taskName": "summarize",
+                        "taskVersion": "v3",
+                        "inputs": {"count": 7},
+                        "waitForCompletion": true,
+                        "pollSeconds": 1,
+                        "maxWaitHours": 24
+                    }
+                }
+            }]),
+        );
+        let flow_id = snapshot.id;
+        storage
+            .save_flow_in_workspace(workspace_id, &snapshot, Some(owner_id))
+            .await
+            .unwrap();
+        vault
+            .store_in_workspace(workspace_id, "flyte-token", "test-token", Some(owner_id))
+            .await
+            .unwrap();
+        let job_id = Uuid::now_v7();
+        storage
+            .enqueue_flow_job(NewFlowJob {
+                job_id,
+                workspace_id,
+                flow_id,
+                snapshot,
+                trigger_node_id: None,
+                trigger_payload: None,
+                scheduled_at: None,
+            })
+            .await
+            .unwrap();
+
+        let first_state = worker_state(Arc::clone(&storage), Arc::clone(&vault));
+        first_state.register_flyte2_node().await;
+        let now = Utc::now();
+        let first_job = storage
+            .claim_flow_job(
+                "before-restart",
+                now,
+                now + ChronoDuration::seconds(JOB_LEASE_SECONDS),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        process_claimed_job(Arc::clone(&first_state), "before-restart", first_job).await;
+        let status: String = sqlx::query_scalar("SELECT status FROM flow_jobs WHERE job_id = ?1")
+            .bind(job_id.to_string())
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "waiting_external");
+        drop(first_state);
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let restarted_state = worker_state(Arc::clone(&storage), vault);
+        restarted_state.register_flyte2_node().await;
+        let now = Utc::now();
+        let waiting_job = storage
+            .claim_waiting_external_flow_job(
+                "after-restart-watcher",
+                now,
+                now + ChronoDuration::seconds(JOB_LEASE_SECONDS),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        process_waiting_external_job(
+            Arc::clone(&restarted_state),
+            "after-restart-watcher",
+            waiting_job,
+        )
+        .await;
+
+        let now = Utc::now();
+        let resumed_job = storage
+            .claim_flow_job(
+                "after-restart-resume",
+                now,
+                now + ChronoDuration::seconds(JOB_LEASE_SECONDS),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resumed_job.checkpoint.is_some());
+        process_claimed_job(
+            Arc::clone(&restarted_state),
+            "after-restart-resume",
+            resumed_job,
+        )
+        .await;
+
+        let status: String = sqlx::query_scalar("SELECT status FROM flow_jobs WHERE job_id = ?1")
+            .bind(job_id.to_string())
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "completed");
+        assert_eq!(
+            fake.create_calls.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            fake.detail_calls.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        server.abort();
     }
 }

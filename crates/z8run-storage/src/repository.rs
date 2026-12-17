@@ -611,6 +611,61 @@ pub trait FlowRepository: Send + Sync {
         error: Option<&str>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, StorageError>;
+    /// Saves a suspended graph checkpoint and releases its live execution lease.
+    async fn suspend_flow_job(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        checkpoint: EncryptedFlowCheckpoint,
+        next_poll_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+    /// Creates a hook continuation after its checkpoint is encrypted.
+    async fn enqueue_flow_continuation(
+        &self,
+        continuation: NewFlowContinuation,
+    ) -> Result<(), StorageError>;
+    /// Atomically creates a connector continuation and releases the ingress lease.
+    async fn enqueue_integration_flow_continuation(
+        &self,
+        continuation: NewFlowContinuation,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+    /// Claims a due external wait with a read-only watcher lease; state stays waiting_external.
+    async fn claim_waiting_external_flow_job(
+        &self,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<FlowJobClaim>, StorageError>;
+    /// Releases a watcher lease and schedules its next read-only poll.
+    async fn defer_waiting_external_flow_job(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        checkpoint: EncryptedFlowCheckpoint,
+        next_poll_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+    /// Queues a checkpoint with resolved external outputs for downstream execution.
+    async fn queue_flow_job_resume(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        checkpoint: EncryptedFlowCheckpoint,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+    /// Finalizes a waiting job after remote failure or max-wait reconciliation.
+    async fn finish_waiting_external_flow_job(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        status: FlowJobState,
+        finished_at: chrono::DateTime<chrono::Utc>,
+        error: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
     /// Marks expired running jobs indeterminate; never retries unknown effects.
     async fn recover_expired_flow_jobs(
         &self,
@@ -644,6 +699,19 @@ pub trait FlowRepository: Send + Sync {
         next_fire_at: chrono::DateTime<chrono::Utc>,
         job: NewFlowJob,
     ) -> Result<bool, StorageError>;
+    /// Inserts the immutable idempotency record before calling Flyte CreateRun.
+    async fn begin_flyte_run(
+        &self,
+        run: NewFlyteRun,
+    ) -> Result<FlyteRunCreateOutcome, StorageError>;
+    /// Loads a Flyte run only within the workspace that owns it.
+    async fn flyte_run_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        run_id: &str,
+    ) -> Result<Option<FlyteRunRecord>, StorageError>;
+    /// Updates mutable Flyte phase data without changing the pinned request identity.
+    async fn update_flyte_run(&self, update: FlyteRunUpdate<'_>) -> Result<bool, StorageError>;
     /// Inserts an immutable workspace-scoped Resonate promise binding, or confirms an identical binding.
     async fn bind_resonate_promise(
         &self,
@@ -726,6 +794,134 @@ pub struct FlowJobClaim {
     pub snapshot: Flow,
     pub trigger_node_id: Option<String>,
     pub trigger_payload: Option<serde_json::Value>,
+    pub checkpoint: Option<EncryptedFlowCheckpoint>,
+    pub integration_run_id: Option<Uuid>,
+}
+
+/// AES-GCM checkpoint bytes. The nonce is stored separately; checkpoint data
+/// is never exposed through a workspace-facing status response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncryptedFlowCheckpoint {
+    pub ciphertext: Vec<u8>,
+    pub nonce: Vec<u8>,
+}
+
+/// A durable continuation created from a hook or connector trigger.
+#[derive(Debug, Clone)]
+pub struct NewFlowContinuation {
+    pub job_id: Uuid,
+    pub trace_id: Uuid,
+    pub workspace_id: Uuid,
+    pub flow_id: Uuid,
+    pub snapshot: Flow,
+    pub trigger_node_id: Option<String>,
+    pub checkpoint: EncryptedFlowCheckpoint,
+    pub next_poll_at: chrono::DateTime<chrono::Utc>,
+    /// Set for signed connector receipts; absent for public hooks.
+    pub integration_run_id: Option<Uuid>,
+}
+
+/// Immutable Flyte run request identity and mutable observed status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlyteRunRecord {
+    pub workspace_id: Uuid,
+    pub flow_id: Uuid,
+    pub trace_id: Uuid,
+    pub node_id: Uuid,
+    pub run_id: String,
+    pub server_url: String,
+    /// Vault key name only, never the credential value.
+    pub vault_key: String,
+    pub org: String,
+    pub project: String,
+    pub domain: String,
+    pub task_name: String,
+    pub task_version: String,
+    pub input_hash: String,
+    pub status: FlyteRunState,
+    pub phase: Option<String>,
+    pub output_uri: Option<String>,
+    pub poll_seconds: u32,
+    pub max_wait_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewFlyteRun {
+    pub workspace_id: Uuid,
+    pub flow_id: Uuid,
+    pub trace_id: Uuid,
+    pub node_id: Uuid,
+    pub run_id: String,
+    pub server_url: String,
+    pub vault_key: String,
+    pub org: String,
+    pub project: String,
+    pub domain: String,
+    pub task_name: String,
+    pub task_version: String,
+    pub input_hash: String,
+    pub poll_seconds: u32,
+    pub max_wait_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlyteRunState {
+    Creating,
+    Running,
+    Succeeded,
+    Failed,
+    Aborted,
+    TimedOut,
+    Indeterminate,
+}
+
+impl FlyteRunState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Creating => "creating",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+            Self::TimedOut => "timed_out",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, StorageError> {
+        match value {
+            "creating" => Ok(Self::Creating),
+            "running" => Ok(Self::Running),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "aborted" => Ok(Self::Aborted),
+            "timed_out" => Ok(Self::TimedOut),
+            "indeterminate" => Ok(Self::Indeterminate),
+            other => Err(StorageError::Serialization(format!(
+                "unknown Flyte run state: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FlyteRunUpdate<'a> {
+    pub workspace_id: Uuid,
+    pub flow_id: Uuid,
+    pub trace_id: Uuid,
+    pub node_id: Uuid,
+    pub status: FlyteRunState,
+    pub phase: &'a str,
+    pub output_uri: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlyteRunCreateOutcome {
+    Created,
+    Existing(Box<FlyteRunRecord>),
+    Conflict,
 }
 
 /// Scheduler binding to one trigger in an immutable flow snapshot.
@@ -761,6 +957,7 @@ pub struct ResonatePromiseBinding {
 pub enum FlowJobState {
     Queued,
     Running,
+    WaitingExternal,
     Completed,
     Failed,
     Stopped,
@@ -772,6 +969,7 @@ impl FlowJobState {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::WaitingExternal => "waiting_external",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
@@ -783,6 +981,7 @@ impl FlowJobState {
         match value {
             "queued" => Ok(Self::Queued),
             "running" => Ok(Self::Running),
+            "waiting_external" => Ok(Self::WaitingExternal),
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
             "stopped" => Ok(Self::Stopped),

@@ -17,11 +17,14 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::workspace::WorkspaceContext;
 use tracing::{error, info, warn};
+use z8run_core::engine::ExecutionOutcome;
 use z8run_core::flow::{Edge, Flow};
 use z8run_core::message::FlowMessage;
 use z8run_core::node::{Node, PortType};
 use z8run_storage::credential_vault::CredentialVault;
-use z8run_storage::repository::{HookRoute, NewFlowJob, NewOpenApiSpec, WorkspaceRole};
+use z8run_storage::repository::{
+    HookRoute, NewFlowContinuation, NewFlowJob, NewOpenApiSpec, WorkspaceRole,
+};
 
 static MCP_INSPECTOR_LIMIT: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(4));
@@ -1370,6 +1373,41 @@ pub(crate) async fn canvas_to_flow(
             validate_duckle_node_config(&config)?;
             let resolved = resolve_vault_refs(config, workspace_id, vault).await?;
             core_node = core_node.with_config(resolved);
+        } else if node_type_str == "flyte2" {
+            let mut config = data
+                .get("config")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            z8run_core::nodes::flyte2::validate_flyte2_config(&config)
+                .map_err(ApiError::bad_request)?;
+            let object = config
+                .as_object_mut()
+                .ok_or_else(|| ApiError::bad_request("Flyte 2 node config must be an object"))?;
+            let token = object
+                .get("bearerToken")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if token.strip_prefix("vault:").is_none_or(|key| {
+                let key = key.trim();
+                key.is_empty() || key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX)
+            }) {
+                return Err(ApiError::bad_request(
+                    "Flyte 2 bearerToken must be a non-reserved workspace vault reference",
+                ));
+            }
+            object.insert(
+                "__z8_workspace".into(),
+                serde_json::Value::String(workspace_id.to_string()),
+            );
+            object.insert(
+                "__z8_flow".into(),
+                serde_json::Value::String(stored.id.to_string()),
+            );
+            object.insert(
+                "__z8_node".into(),
+                serde_json::Value::String(core_node.id.to_string()),
+            );
+            core_node = core_node.with_config(config);
         } else if node_type_str == "zen_decision" {
             let config = data
                 .get("config")
@@ -2471,23 +2509,21 @@ async fn hook_handler(
             "query": query_json,
             "body": body_json,
         });
-        let trigger_msg = FlowMessage::new(Uuid::nil(), "hook", trigger_payload, trace_id);
+        let trigger_msg = FlowMessage::new(trigger_id, "trigger", trigger_payload, trace_id);
         let (tx, rx) = tokio::sync::oneshot::channel();
         state.webhook_responders.write().await.insert(trace_id, tx);
-
-        if let Err(error) = state
-            .engine
-            .execute_with_trigger(exec_flow, Some(trigger_msg))
-            .await
-        {
-            state.webhook_responders.write().await.remove(&trace_id);
-            error!(%error, "Failed to execute flow");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("Flow execution failed: {error}")})),
-            );
-        }
-
+        tokio::spawn(run_hook_durable(
+            Arc::clone(&state),
+            HookDurableExecution {
+                flow: exec_flow,
+                trigger: trigger_msg,
+                trace_id,
+                workspace_id,
+                flow_id,
+                snapshot: snapshot.clone(),
+                trigger_node_id: hook.node_id.clone(),
+            },
+        ));
         await_flow_response(flow_id, trace_id, rx, &state, lease_seconds).await
     }
     .await;
@@ -2498,6 +2534,82 @@ async fn hook_handler(
         }
     }
     response
+}
+
+struct HookDurableExecution {
+    flow: Flow,
+    trigger: FlowMessage,
+    trace_id: Uuid,
+    workspace_id: Uuid,
+    flow_id: Uuid,
+    snapshot: Flow,
+    trigger_node_id: String,
+}
+
+async fn run_hook_durable(state: Arc<AppState>, execution: HookDurableExecution) {
+    let HookDurableExecution {
+        flow,
+        trigger,
+        trace_id,
+        workspace_id,
+        flow_id,
+        snapshot,
+        trigger_node_id,
+    } = execution;
+    let outcome = state
+        .engine
+        .execute_durable_and_wait(flow, Some(trigger), trace_id)
+        .await;
+    let Ok(ExecutionOutcome::Suspended(checkpoint)) = outcome else {
+        return;
+    };
+    let job_id = Uuid::now_v7();
+    let response = async {
+        let next_poll_at = crate::flow_jobs::checkpoint_next_poll_at(&checkpoint)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let checkpoint =
+            crate::flow_jobs::seal_checkpoint(&state, workspace_id, job_id, &checkpoint)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let continuation = NewFlowContinuation {
+            job_id,
+            trace_id,
+            workspace_id,
+            flow_id,
+            snapshot,
+            trigger_node_id: Some(trigger_node_id),
+            checkpoint,
+            next_poll_at,
+            integration_run_id: None,
+        };
+        state
+            .storage
+            .enqueue_flow_continuation(continuation)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        Ok::<_, StatusCode>(())
+    }
+    .await;
+    let (status, body) = match response {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "status": "waiting_external",
+                "jobId": job_id,
+                "traceId": trace_id,
+            }),
+        ),
+        Err(status) => (
+            status,
+            serde_json::json!({"error": "Could not persist flow continuation"}),
+        ),
+    };
+    if let Some(sender) = state.webhook_responders.write().await.remove(&trace_id) {
+        let _ = sender.send(z8run_core::nodes::http_out::WebhookResponse {
+            status: status.as_u16(),
+            headers: HashMap::new(),
+            body,
+        });
+    }
 }
 
 /// Shared logic: waits for the oneshot response from http-out node.
@@ -3198,5 +3310,221 @@ header = "Authorization"
         .await
         .unwrap_or_else(|error| panic!("{}", error.message));
         assert_eq!(flow.nodes[0].config, json!({ "token": "secret-value" }));
+    }
+
+    #[tokio::test]
+    async fn flyte_nodes_receive_trusted_context_and_reject_reserved_secrets() {
+        use z8run_storage::credential_vault::SqliteCredentialVault;
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let vault = SqliteCredentialVault::new(pool, "flyte-config-test");
+        let workspace_id = Uuid::now_v7();
+        let config = || {
+            json!({
+                "serverUrl": "https://flyte.example.test",
+                "bearerToken": "vault:flyte-token",
+                "org": "acme",
+                "project": "analytics",
+                "domain": "development",
+                "taskName": "summarize",
+                "taskVersion": "v3",
+                "inputs": {"count": 3},
+                "pollSeconds": 5,
+                "maxWaitHours": 24
+            })
+        };
+        let compile = |config| {
+            let mut flow = Flow::new("flyte canvas config");
+            flow.metadata.positions.insert(
+                "canvas_nodes".into(),
+                json!([{
+                    "id": "flyte-node",
+                    "data": {"type": "flyte2", "config": config}
+                }]),
+            );
+            flow
+        };
+
+        let stored = compile(config());
+        let expected_flow_id = stored.id;
+        let expected_node_id = Uuid::new_v5(&stored.id, b"flyte-node");
+        let (flow, _) = canvas_to_flow(&stored, workspace_id, &vault, &[])
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(
+            flow.nodes[0].config["__z8_workspace"],
+            workspace_id.to_string()
+        );
+        assert_eq!(
+            flow.nodes[0].config["__z8_flow"],
+            expected_flow_id.to_string()
+        );
+        assert_eq!(
+            flow.nodes[0].config["__z8_node"],
+            expected_node_id.to_string()
+        );
+        assert_eq!(flow.nodes[0].config["bearerToken"], "vault:flyte-token");
+
+        let mut reserved = config();
+        reserved["bearerToken"] = json!("vault:__integrations/duck-leak");
+        let error = canvas_to_flow(&compile(reserved), workspace_id, &vault, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "Flyte 2 bearerToken must be a non-reserved workspace vault reference"
+        );
+    }
+    struct SuspendTestFactory;
+    struct SuspendTestExecutor;
+
+    #[async_trait::async_trait]
+    impl z8run_core::engine::NodeExecutor for SuspendTestExecutor {
+        async fn process(
+            &self,
+            _message: FlowMessage,
+        ) -> z8run_core::error::Z8Result<Vec<FlowMessage>> {
+            Ok(Vec::new())
+        }
+
+        async fn process_with_control(
+            &self,
+            message: FlowMessage,
+        ) -> z8run_core::error::Z8Result<z8run_core::engine::NodeProcessResult> {
+            let now = chrono::Utc::now();
+            Ok(z8run_core::engine::NodeProcessResult::Suspend {
+                token: json!({
+                    "run_id": "flyte-test-run",
+                    "poll_seconds": 5,
+                    "max_wait_at": (now + chrono::Duration::hours(1)).to_rfc3339(),
+                    "next_poll_at": (now + chrono::Duration::seconds(5)).to_rfc3339(),
+                }),
+                input: message,
+            })
+        }
+
+        async fn configure(
+            &mut self,
+            _config: serde_json::Value,
+        ) -> z8run_core::error::Z8Result<()> {
+            Ok(())
+        }
+
+        async fn validate(&self) -> z8run_core::error::Z8Result<()> {
+            Ok(())
+        }
+
+        fn node_type(&self) -> &str {
+            "test-suspend"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl z8run_core::engine::NodeExecutorFactory for SuspendTestFactory {
+        async fn create(
+            &self,
+            _config: serde_json::Value,
+        ) -> z8run_core::error::Z8Result<Box<dyn z8run_core::engine::NodeExecutor>> {
+            Ok(Box::new(SuspendTestExecutor))
+        }
+
+        fn node_type(&self) -> &str {
+            "test-suspend"
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_returns_accepted_only_after_encrypted_continuation_persists() {
+        use z8run_storage::credential_vault::SqliteCredentialVault;
+        use z8run_storage::repository::{
+            personal_workspace_id, FlowRepository, UserRecord, UserRepository,
+        };
+        use z8run_storage::sqlite::SqliteStorage;
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let storage = Arc::new(SqliteStorage::from_pool(pool.clone()));
+        storage.migrate().await.unwrap();
+        let vault = Arc::new(SqliteCredentialVault::new(pool, "hook-checkpoint-test-key"));
+        let user_id = Uuid::now_v7();
+        storage
+            .create_user(&UserRecord {
+                id: user_id,
+                email: format!("{user_id}@example.test"),
+                username: format!("user-{}", user_id.simple()),
+                password_hash: "unused".into(),
+                roles: vec!["user".into()],
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        let workspace_id = personal_workspace_id(user_id);
+        let mut flow = Flow::new("durable hook continuation");
+        let node = Node::new("Wait for Flyte", "test-suspend").with_input("hook", PortType::Any);
+        let node_id = node.id;
+        flow.add_node(node);
+        storage
+            .save_flow_in_workspace(workspace_id, &flow, Some(user_id))
+            .await
+            .unwrap();
+
+        let state = AppState::new(
+            storage.clone(),
+            storage.clone(),
+            storage.clone(),
+            storage.clone(),
+            vault,
+            crate::state::AppStateConfig {
+                jwt_secret: "hook-checkpoint-test-jwt-key".into(),
+                port: 0,
+                cluster: None,
+            },
+        );
+        state
+            .engine
+            .register_node_type(Arc::new(SuspendTestFactory))
+            .await;
+        let state = Arc::new(state);
+        let trace_id = Uuid::now_v7();
+        let job_id_response = {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.webhook_responders.write().await.insert(trace_id, tx);
+            run_hook_durable(
+                Arc::clone(&state),
+                HookDurableExecution {
+                    flow: flow.clone(),
+                    trigger: FlowMessage::new(node_id, "hook", json!({}), trace_id),
+                    trace_id,
+                    workspace_id,
+                    flow_id: flow.id,
+                    snapshot: flow,
+                    trigger_node_id: node_id.to_string(),
+                },
+            )
+            .await;
+            let response = rx.await.unwrap();
+            assert_eq!(response.status, StatusCode::ACCEPTED.as_u16());
+            assert_eq!(response.body["status"], "waiting_external");
+            response.body["jobId"].as_str().unwrap().to_string()
+        };
+        let (status, ciphertext, nonce): (String, Option<Vec<u8>>, Option<Vec<u8>>) =
+            sqlx::query_as(
+                "SELECT status, checkpoint_ciphertext, checkpoint_nonce FROM flow_jobs WHERE job_id = ?1",
+            )
+            .bind(job_id_response)
+            .fetch_one(storage.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "waiting_external");
+        assert!(ciphertext.is_some_and(|bytes| !bytes.is_empty()));
+        assert!(nonce.is_some_and(|bytes| !bytes.is_empty()));
     }
 }

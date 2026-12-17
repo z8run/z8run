@@ -894,6 +894,53 @@ export const FIELD_REGISTRY: Record<FieldKey, FieldDescriptor> = {
     step: 1_000,
     unit: "ms",
   },
+
+  // ─── Flyte 2 ───────────────────────────────────────────────────
+  "flyte2:serverUrl": {
+    type: "text",
+    placeholder: "https://flyte.example.com",
+    mono: true,
+    hint: "Private or in-cluster servers require Z8_EGRESS_ALLOW.",
+  },
+  "flyte2:bearerToken": {
+    type: "vault",
+    vaultOnly: true,
+    placeholder: "Workspace Flyte bearer token",
+    suggestedKeyName: "flyte-bearer-token",
+  },
+  "flyte2:org": { type: "text", placeholder: "organization", mono: true },
+  "flyte2:project": { type: "text", placeholder: "project", mono: true },
+  "flyte2:domain": { type: "text", placeholder: "development", mono: true },
+  "flyte2:taskName": { type: "text", placeholder: "task-name", mono: true },
+  "flyte2:taskVersion": { type: "text", placeholder: "version", mono: true },
+  "flyte2:inputs": {
+    type: "code-editor",
+    language: "json",
+    rows: 8,
+    placeholder: "{}",
+    hint: "Scalar values support {payload.path} templates.",
+  },
+  "flyte2:waitForCompletion": {
+    type: "checkbox",
+    defaultValue: true,
+    checkboxLabel: "Wait for the Flyte run and resume downstream nodes",
+  },
+  "flyte2:pollSeconds": {
+    type: "number-unit",
+    defaultValue: 5,
+    min: 1,
+    max: 300,
+    step: 1,
+    unit: "seconds",
+  },
+  "flyte2:maxWaitHours": {
+    type: "number-unit",
+    defaultValue: 24,
+    min: 1,
+    max: 168,
+    step: 1,
+    unit: "hours",
+  },
   // ─── Resonate ───────────────────────────────────────────────────
   "resonate:action": {
     type: "select",

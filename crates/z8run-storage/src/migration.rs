@@ -2042,6 +2042,121 @@ CREATE TABLE resonate_callback_nonces (
 CREATE INDEX idx_resonate_callback_nonces_expiry ON resonate_callback_nonces(expires_at);
 "#;
 
+/// PostgreSQL V18: durable external-flow continuations and Flyte run identity.
+pub const PG_MIGRATION_V18: &str = r#"
+ALTER TABLE flow_jobs DROP CONSTRAINT IF EXISTS flow_jobs_status_check;
+ALTER TABLE flow_jobs ADD CONSTRAINT flow_jobs_status_check
+    CHECK (status IN ('queued', 'running', 'waiting_external', 'completed', 'failed', 'stopped', 'indeterminate'));
+ALTER TABLE flow_jobs ADD COLUMN checkpoint_ciphertext BYTEA;
+ALTER TABLE flow_jobs ADD COLUMN checkpoint_nonce BYTEA;
+ALTER TABLE flow_jobs ADD COLUMN next_poll_at TIMESTAMPTZ;
+ALTER TABLE flow_jobs ADD COLUMN external_worker_id TEXT;
+ALTER TABLE flow_jobs ADD COLUMN external_lease_until TIMESTAMPTZ;
+ALTER TABLE flow_jobs ADD COLUMN integration_run_id TEXT;
+ALTER TABLE flow_jobs ADD CONSTRAINT flow_jobs_checkpoint_pair
+    CHECK ((checkpoint_ciphertext IS NULL) = (checkpoint_nonce IS NULL));
+ALTER TABLE flow_jobs ADD CONSTRAINT flow_jobs_external_lease_pair
+    CHECK ((external_worker_id IS NULL) = (external_lease_until IS NULL));
+CREATE INDEX idx_flow_jobs_external_due
+    ON flow_jobs(next_poll_at, external_lease_until, job_id) WHERE status = 'waiting_external';
+
+CREATE TABLE flyte_runs (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    trace_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    server_url TEXT NOT NULL,
+    vault_key TEXT NOT NULL,
+    org TEXT NOT NULL,
+    project TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    task_name TEXT NOT NULL,
+    task_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('creating', 'running', 'succeeded', 'failed', 'aborted', 'timed_out', 'indeterminate')),
+    phase TEXT,
+    output_uri TEXT,
+    poll_seconds INTEGER NOT NULL CHECK (poll_seconds BETWEEN 1 AND 300),
+    max_wait_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (workspace_id, run_id),
+    UNIQUE (workspace_id, flow_id, trace_id, node_id)
+);
+CREATE INDEX idx_flyte_runs_flow ON flyte_runs(workspace_id, flow_id, created_at DESC);
+"#;
+
+/// SQLite V18: durable external-flow continuations and Flyte run identity.
+pub const SQLITE_MIGRATION_V18: &str = r#"
+CREATE TABLE flow_jobs_v18 (
+    job_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL UNIQUE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    flow_snapshot TEXT NOT NULL,
+    trigger_node_id TEXT,
+    trigger_payload TEXT,
+    scheduled_at TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'waiting_external', 'completed', 'failed', 'stopped', 'indeterminate')),
+    worker_id TEXT,
+    lease_until TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    started_at TEXT,
+    finished_at TEXT,
+    error TEXT,
+    checkpoint_ciphertext BLOB,
+    checkpoint_nonce BLOB,
+    next_poll_at TEXT,
+    external_worker_id TEXT,
+    external_lease_until TEXT,
+    integration_run_id TEXT,
+    UNIQUE (flow_id, trigger_node_id, scheduled_at),
+    CHECK ((checkpoint_ciphertext IS NULL) = (checkpoint_nonce IS NULL)),
+    CHECK ((external_worker_id IS NULL) = (external_lease_until IS NULL))
+);
+INSERT INTO flow_jobs_v18 (
+    job_id, trace_id, workspace_id, flow_id, flow_snapshot, trigger_node_id,
+    trigger_payload, scheduled_at, status, worker_id, lease_until,
+    cancel_requested, created_at, started_at, finished_at, error
+)
+SELECT job_id, trace_id, workspace_id, flow_id, flow_snapshot, trigger_node_id,
+       trigger_payload, scheduled_at, status, worker_id, lease_until,
+       cancel_requested, created_at, started_at, finished_at, error
+FROM flow_jobs;
+DROP TABLE flow_jobs;
+ALTER TABLE flow_jobs_v18 RENAME TO flow_jobs;
+CREATE INDEX idx_flow_jobs_queue ON flow_jobs(created_at, job_id) WHERE status = 'queued';
+CREATE INDEX idx_flow_jobs_flow ON flow_jobs(workspace_id, flow_id, status);
+CREATE INDEX idx_flow_jobs_external_due
+    ON flow_jobs(next_poll_at, external_lease_until, job_id) WHERE status = 'waiting_external';
+
+CREATE TABLE flyte_runs (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    trace_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    server_url TEXT NOT NULL,
+    vault_key TEXT NOT NULL,
+    org TEXT NOT NULL,
+    project TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    task_name TEXT NOT NULL,
+    task_version TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('creating', 'running', 'succeeded', 'failed', 'aborted', 'timed_out', 'indeterminate')),
+    phase TEXT,
+    output_uri TEXT,
+    poll_seconds INTEGER NOT NULL CHECK (poll_seconds BETWEEN 1 AND 300),
+    max_wait_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, run_id),
+    UNIQUE (workspace_id, flow_id, trace_id, node_id)
+);
+CREATE INDEX idx_flyte_runs_flow ON flyte_runs(workspace_id, flow_id, created_at DESC);
+"#;
+
 const PG_V17_LOCK: i64 = 0x7a38_7275_6e11;
 
 async fn apply_pg_v17(pool: &sqlx::PgPool) -> Result<(), StorageError> {
@@ -2098,6 +2213,75 @@ async fn apply_sqlite_v17(pool: &sqlx::SqlitePool) -> Result<(), StorageError> {
         }
         let now = chrono::Utc::now().to_rfc3339();
         sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (17, ?1)")
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("COMMIT").execute(&mut *conn).await?;
+        Ok(())
+    }
+    .await;
+    if outcome.is_err() && sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+        conn.close_on_drop();
+    }
+    outcome
+}
+
+const PG_V18_LOCK: i64 = 0x7a38_7275_6e12;
+
+async fn apply_pg_v18(pool: &sqlx::PgPool) -> Result<(), StorageError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(PG_V18_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let applied: Option<(i32,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 18")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if applied.is_some() {
+        tx.rollback().await?;
+        return Ok(());
+    }
+    for stmt in &split_statements(PG_MIGRATION_V18) {
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| StorageError::Migration(format!("V18 failed: {error}")))?;
+    }
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (18, NOW())")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn apply_sqlite_v18(pool: &sqlx::SqlitePool) -> Result<(), StorageError> {
+    let mut conn = pool.acquire().await?;
+    let applied: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 18")
+            .fetch_optional(&mut *conn)
+            .await?;
+    if applied.is_some() {
+        return Ok(());
+    }
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let outcome: Result<(), StorageError> = async {
+        let applied: Option<(i64,)> =
+            sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 18")
+                .fetch_optional(&mut *conn)
+                .await?;
+        if applied.is_some() {
+            sqlx::query("ROLLBACK").execute(&mut *conn).await?;
+            return Ok(());
+        }
+        for stmt in &split_statements(SQLITE_MIGRATION_V18) {
+            sqlx::query(migration_statement(stmt))
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| StorageError::Migration(format!("V18 failed: {error}")))?;
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (18, ?1)")
             .bind(now)
             .execute(&mut *conn)
             .await?;
@@ -2439,6 +2623,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
     apply_pg_v15(pool).await?;
     apply_pg_v16(pool).await?;
     apply_pg_v17(pool).await?;
+    apply_pg_v18(pool).await?;
 
     Ok(())
 }
@@ -2602,6 +2787,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
     apply_sqlite_v15(pool).await?;
     apply_sqlite_v16(pool).await?;
     apply_sqlite_v17(pool).await?;
+    apply_sqlite_v18(pool).await?;
 
     Ok(())
 }

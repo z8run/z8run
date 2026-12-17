@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Clock3,
   Globe,
   MessageSquare,
   Play,
@@ -97,6 +98,28 @@ const EVENT_CONFIG: Record<string, EventDisplay> = {
     color: "text-amber-400",
     label: "QUEUE STOPPED",
     detail: () => "Queued flow jobs stopped",
+  },
+  node_waiting_external: {
+    icon: Clock3,
+    color: "text-amber-400",
+    label: "EXTERNAL WAIT",
+    detail: (e, resolve) => {
+      const info = e.node_id ? resolve(e.node_id) : undefined;
+      return info
+        ? `"${info.label}" is waiting for an external task`
+        : `Node ${e.node_id?.substring(0, 8) ?? "?"} is waiting for an external task`;
+    },
+  },
+  node_external_resolved: {
+    icon: CheckCircle2,
+    color: "text-green-400",
+    label: "EXTERNAL RESUMED",
+    detail: (e, resolve) => {
+      const info = e.node_id ? resolve(e.node_id) : undefined;
+      return info
+        ? `"${info.label}" resolved; flow resumed`
+        : `Node ${e.node_id?.substring(0, 8) ?? "?"} resolved; flow resumed`;
+    },
   },
   node_started: {
     icon: Zap,

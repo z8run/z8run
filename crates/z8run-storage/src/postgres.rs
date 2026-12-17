@@ -6,14 +6,15 @@ use uuid::Uuid;
 use z8run_core::flow::Flow;
 
 use crate::repository::{
-    personal_workspace_id, plan_group_memberships, ExecutionRecord, ExecutionRepository,
-    FlowJobClaim, FlowJobState, FlowRepository, FlowSchedule, FlowWithRevision,
+    personal_workspace_id, plan_group_memberships, EncryptedFlowCheckpoint, ExecutionRecord,
+    ExecutionRepository, FlowJobClaim, FlowJobState, FlowRepository, FlowSchedule,
+    FlowWithRevision, FlyteRunCreateOutcome, FlyteRunRecord, FlyteRunState, FlyteRunUpdate,
     GroupMembershipChange, HookRoute, IntegrationIngressContext, IntegrationKeyState,
     IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState, IntegrationRunStatus,
-    InviteAcceptOutcome, InvitePreview, MembershipSource, NewFlowJob, NewInvite, NewOpenApiSpec,
-    OpenApiSpecSummary, ResonatePromiseBinding, UserRecord, UserRepository, Workspace,
-    WorkspaceGroupMapping, WorkspaceHookMatch, WorkspaceInvite, WorkspaceMember,
-    WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
+    InviteAcceptOutcome, InvitePreview, MembershipSource, NewFlowContinuation, NewFlowJob,
+    NewFlyteRun, NewInvite, NewOpenApiSpec, OpenApiSpecSummary, ResonatePromiseBinding, UserRecord,
+    UserRepository, Workspace, WorkspaceGroupMapping, WorkspaceHookMatch, WorkspaceInvite,
+    WorkspaceMember, WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
 };
 use crate::{conflict_or_db, oidc_username, StorageError};
 
@@ -28,6 +29,56 @@ struct PgExecutionHistoryRow {
     duration_ms: Option<i64>,
     error: Option<String>,
     node_logs: serde_json::Value,
+}
+
+#[derive(sqlx::FromRow)]
+struct PgFlyteRunRow {
+    workspace_id: String,
+    flow_id: String,
+    trace_id: String,
+    node_id: String,
+    run_id: String,
+    server_url: String,
+    vault_key: String,
+    org: String,
+    project: String,
+    domain: String,
+    task_name: String,
+    task_version: String,
+    input_hash: String,
+    status: String,
+    phase: Option<String>,
+    output_uri: Option<String>,
+    poll_seconds: i32,
+    max_wait_at: chrono::DateTime<chrono::Utc>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl PgFlyteRunRow {
+    fn into_record(self) -> Result<FlyteRunRecord, StorageError> {
+        Ok(FlyteRunRecord {
+            workspace_id: parse_uuid(&self.workspace_id)?,
+            flow_id: parse_uuid(&self.flow_id)?,
+            trace_id: parse_uuid(&self.trace_id)?,
+            node_id: parse_uuid(&self.node_id)?,
+            run_id: self.run_id,
+            server_url: self.server_url,
+            vault_key: self.vault_key,
+            org: self.org,
+            project: self.project,
+            domain: self.domain,
+            task_name: self.task_name,
+            task_version: self.task_version,
+            input_hash: self.input_hash,
+            status: FlyteRunState::parse(&self.status)?,
+            phase: self.phase,
+            output_uri: self.output_uri,
+            poll_seconds: u32::try_from(self.poll_seconds)
+                .map_err(|error| StorageError::Serialization(error.to_string()))?,
+            max_wait_at: self.max_wait_at,
+            created_at: self.created_at,
+        })
+    }
 }
 
 /// PostgreSQL-backed storage for flows and executions.
@@ -1123,13 +1174,16 @@ impl FlowRepository for PgStorage {
             serde_json::Value,
             Option<String>,
             Option<serde_json::Value>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<String>,
         );
         let row: Option<Row> = sqlx::query_as(
             "UPDATE flow_jobs SET status = 'running', worker_id = $1, started_at = $2, lease_until = $3
              WHERE status = 'queued' AND job_id = (
                  SELECT job_id FROM flow_jobs WHERE status = 'queued'
                  ORDER BY created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED)
-             RETURNING job_id, trace_id, workspace_id, flow_id, flow_snapshot, trigger_node_id, trigger_payload",
+             RETURNING job_id, trace_id, workspace_id, flow_id, flow_snapshot, trigger_node_id, trigger_payload, checkpoint_ciphertext, checkpoint_nonce, integration_run_id",
         )
         .bind(worker_id)
         .bind(now)
@@ -1137,16 +1191,29 @@ impl FlowRepository for PgStorage {
         .fetch_optional(&self.pool)
         .await?;
         row.map(
-            |(job, trace, workspace, flow, snapshot, trigger, payload)| {
+            |(
+                job,
+                trace,
+                workspace,
+                flow,
+                snapshot,
+                trigger,
+                payload,
+                ciphertext,
+                nonce,
+                integration_run,
+            )| {
                 Ok(FlowJobClaim {
                     job_id: parse_uuid(&job)?,
                     trace_id: parse_uuid(&trace)?,
                     workspace_id: parse_uuid(&workspace)?,
                     flow_id: parse_uuid(&flow)?,
                     snapshot: serde_json::from_value(snapshot)
-                        .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                        .map_err(|error| StorageError::Serialization(error.to_string()))?,
                     trigger_node_id: trigger,
                     trigger_payload: payload,
+                    checkpoint: parse_checkpoint(ciphertext, nonce)?,
+                    integration_run_id: integration_run.map(|id| parse_uuid(&id)).transpose()?,
                 })
             },
         )
@@ -1203,7 +1270,162 @@ impl FlowRepository for PgStorage {
             return Ok(false);
         }
         Ok(sqlx::query(
-            "UPDATE flow_jobs SET status = CASE WHEN cancel_requested THEN 'stopped' ELSE $3 END, finished_at = $4, error = CASE WHEN cancel_requested THEN 'flow execution stopped' ELSE $5 END WHERE job_id = $1 AND worker_id = $2 AND status = 'running' AND lease_until > $6",
+            "UPDATE flow_jobs SET status = CASE WHEN cancel_requested THEN 'stopped' ELSE $3 END, finished_at = $4, error = CASE WHEN cancel_requested THEN 'flow execution stopped' ELSE $5 END, checkpoint_ciphertext = NULL, checkpoint_nonce = NULL, next_poll_at = NULL, external_worker_id = NULL, external_lease_until = NULL WHERE job_id = $1 AND worker_id = $2 AND status = 'running' AND lease_until > $6",
+        )
+        .bind(job_id.to_string())
+        .bind(worker_id)
+        .bind(status.as_str())
+        .bind(finished_at)
+        .bind(error)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected() == 1)
+    }
+
+    async fn suspend_flow_job(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        checkpoint: EncryptedFlowCheckpoint,
+        next_poll_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        Ok(sqlx::query(
+            "UPDATE flow_jobs SET status = 'waiting_external', checkpoint_ciphertext = $3, checkpoint_nonce = $4, next_poll_at = $5, worker_id = NULL, lease_until = NULL WHERE job_id = $1 AND worker_id = $2 AND status = 'running' AND cancel_requested = FALSE AND lease_until > $6",
+        )
+        .bind(job_id.to_string())
+        .bind(worker_id)
+        .bind(checkpoint.ciphertext)
+        .bind(checkpoint.nonce)
+        .bind(next_poll_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected() == 1)
+    }
+
+    async fn claim_waiting_external_flow_job(
+        &self,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<FlowJobClaim>, StorageError> {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            serde_json::Value,
+            Option<String>,
+            Option<serde_json::Value>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<String>,
+        );
+        let row: Option<Row> = sqlx::query_as(
+            "UPDATE flow_jobs SET external_worker_id = $1, external_lease_until = $3
+             WHERE job_id = (
+                 SELECT job_id FROM flow_jobs WHERE status = 'waiting_external' AND next_poll_at <= $2
+                   AND (external_lease_until IS NULL OR external_lease_until <= $2)
+                 ORDER BY next_poll_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+               AND status = 'waiting_external'
+             RETURNING job_id, trace_id, workspace_id, flow_id, flow_snapshot, trigger_node_id, trigger_payload, checkpoint_ciphertext, checkpoint_nonce, integration_run_id",
+        )
+        .bind(worker_id)
+        .bind(now)
+        .bind(lease_until)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(
+            |(
+                job,
+                trace,
+                workspace,
+                flow,
+                snapshot,
+                trigger,
+                payload,
+                ciphertext,
+                nonce,
+                integration_run,
+            )| {
+                Ok(FlowJobClaim {
+                    job_id: parse_uuid(&job)?,
+                    trace_id: parse_uuid(&trace)?,
+                    workspace_id: parse_uuid(&workspace)?,
+                    flow_id: parse_uuid(&flow)?,
+                    snapshot: serde_json::from_value(snapshot)
+                        .map_err(|error| StorageError::Serialization(error.to_string()))?,
+                    trigger_node_id: trigger,
+                    trigger_payload: payload,
+                    checkpoint: parse_checkpoint(ciphertext, nonce)?,
+                    integration_run_id: integration_run.map(|id| parse_uuid(&id)).transpose()?,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    async fn defer_waiting_external_flow_job(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        checkpoint: EncryptedFlowCheckpoint,
+        next_poll_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        Ok(sqlx::query(
+            "UPDATE flow_jobs SET checkpoint_ciphertext = $3, checkpoint_nonce = $4, next_poll_at = $5, external_worker_id = NULL, external_lease_until = NULL WHERE job_id = $1 AND external_worker_id = $2 AND status = 'waiting_external' AND external_lease_until > $6",
+        )
+        .bind(job_id.to_string())
+        .bind(worker_id)
+        .bind(checkpoint.ciphertext)
+        .bind(checkpoint.nonce)
+        .bind(next_poll_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected() == 1)
+    }
+
+    async fn queue_flow_job_resume(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        checkpoint: EncryptedFlowCheckpoint,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        Ok(sqlx::query(
+            "UPDATE flow_jobs SET status = 'queued', checkpoint_ciphertext = $3, checkpoint_nonce = $4, next_poll_at = NULL, external_worker_id = NULL, external_lease_until = NULL, error = NULL WHERE job_id = $1 AND external_worker_id = $2 AND status = 'waiting_external' AND cancel_requested = FALSE AND external_lease_until > $5",
+        )
+        .bind(job_id.to_string())
+        .bind(worker_id)
+        .bind(checkpoint.ciphertext)
+        .bind(checkpoint.nonce)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected() == 1)
+    }
+
+    async fn finish_waiting_external_flow_job(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        status: FlowJobState,
+        finished_at: chrono::DateTime<chrono::Utc>,
+        error: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        if !matches!(
+            status,
+            FlowJobState::Failed | FlowJobState::Stopped | FlowJobState::Indeterminate
+        ) {
+            return Ok(false);
+        }
+        Ok(sqlx::query(
+            "UPDATE flow_jobs SET status = CASE WHEN cancel_requested THEN 'stopped' ELSE $3 END, finished_at = $4, error = CASE WHEN cancel_requested THEN 'flow execution stopped' ELSE $5 END, checkpoint_ciphertext = NULL, checkpoint_nonce = NULL, next_poll_at = NULL, external_worker_id = NULL, external_lease_until = NULL WHERE job_id = $1 AND external_worker_id = $2 AND status = 'waiting_external' AND external_lease_until > $6",
         )
         .bind(job_id.to_string())
         .bind(worker_id)
@@ -1254,6 +1476,15 @@ impl FlowRepository for PgStorage {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        let waiting = sqlx::query(
+            "UPDATE flow_jobs SET status = 'stopped', finished_at = $3, error = 'external wait stopped locally', checkpoint_ciphertext = NULL, checkpoint_nonce = NULL, next_poll_at = NULL, external_worker_id = NULL, external_lease_until = NULL WHERE workspace_id = $1 AND flow_id = $2 AND status = 'waiting_external'",
+        )
+        .bind(workspace_id.to_string())
+        .bind(flow_id.to_string())
+        .bind(finished_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         let running = sqlx::query(
             "UPDATE flow_jobs SET cancel_requested = TRUE WHERE workspace_id = $1 AND flow_id = $2 AND status = 'running'",
         )
@@ -1276,7 +1507,7 @@ impl FlowRepository for PgStorage {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(queued + running)
+        Ok(queued + waiting + running)
     }
     async fn flow_scheduler_now(&self) -> Result<chrono::DateTime<chrono::Utc>, StorageError> {
         Ok(
@@ -1401,6 +1632,190 @@ impl FlowRepository for PgStorage {
         .await?;
         tx.commit().await?;
         Ok(true)
+    }
+    async fn enqueue_flow_continuation(
+        &self,
+        continuation: NewFlowContinuation,
+    ) -> Result<(), StorageError> {
+        let snapshot = serde_json::to_value(&continuation.snapshot)
+            .map_err(|error| StorageError::Serialization(error.to_string()))?;
+        sqlx::query(
+            "INSERT INTO flow_jobs (job_id, trace_id, workspace_id, flow_id, flow_snapshot, trigger_node_id, status, checkpoint_ciphertext, checkpoint_nonce, next_poll_at, integration_run_id) VALUES ($1, $2, $3, $4, $5, $6, 'waiting_external', $7, $8, $9, $10)",
+        )
+        .bind(continuation.job_id.to_string())
+        .bind(continuation.trace_id.to_string())
+        .bind(continuation.workspace_id.to_string())
+        .bind(continuation.flow_id.to_string())
+        .bind(snapshot)
+        .bind(continuation.trigger_node_id)
+        .bind(continuation.checkpoint.ciphertext)
+        .bind(continuation.checkpoint.nonce)
+        .bind(continuation.next_poll_at)
+        .bind(continuation.integration_run_id.map(|id| id.to_string()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn enqueue_integration_flow_continuation(
+        &self,
+        continuation: NewFlowContinuation,
+        worker_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        let integration_run_id = continuation.integration_run_id.ok_or_else(|| {
+            StorageError::Serialization("connector continuation needs its ingress run id".into())
+        })?;
+        let snapshot = serde_json::to_value(&continuation.snapshot)
+            .map_err(|error| StorageError::Serialization(error.to_string()))?;
+        let mut tx = self.pool.begin().await?;
+        let released = sqlx::query(
+            "UPDATE integration_runs SET status = 'completed', finished_at = $3, error = NULL WHERE run_id = $1 AND worker_id = $2 AND status = 'running' AND lease_until > $4",
+        )
+        .bind(integration_run_id.to_string())
+        .bind(worker_id)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if released != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO flow_jobs (job_id, trace_id, workspace_id, flow_id, flow_snapshot, trigger_node_id, status, checkpoint_ciphertext, checkpoint_nonce, next_poll_at, integration_run_id) VALUES ($1, $2, $3, $4, $5, $6, 'waiting_external', $7, $8, $9, $10)",
+        )
+        .bind(continuation.job_id.to_string())
+        .bind(continuation.trace_id.to_string())
+        .bind(continuation.workspace_id.to_string())
+        .bind(continuation.flow_id.to_string())
+        .bind(snapshot)
+        .bind(continuation.trigger_node_id)
+        .bind(continuation.checkpoint.ciphertext)
+        .bind(continuation.checkpoint.nonce)
+        .bind(continuation.next_poll_at)
+        .bind(integration_run_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn begin_flyte_run(
+        &self,
+        run: NewFlyteRun,
+    ) -> Result<FlyteRunCreateOutcome, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let owned: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM flows WHERE id = $1 AND workspace_id = $2 FOR UPDATE")
+                .bind(run.flow_id.to_string())
+                .bind(run.workspace_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if owned.is_none() {
+            return Err(StorageError::FlowNotFound(run.flow_id));
+        }
+        let poll_seconds = i32::try_from(run.poll_seconds)
+            .map_err(|error| StorageError::Serialization(error.to_string()))?;
+        let inserted = sqlx::query(
+            "INSERT INTO flyte_runs (workspace_id, flow_id, trace_id, node_id, run_id, server_url, vault_key, org, project, domain, task_name, task_version, input_hash, status, poll_seconds, max_wait_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'creating', $14, $15, $16) ON CONFLICT DO NOTHING",
+        )
+        .bind(run.workspace_id.to_string())
+        .bind(run.flow_id.to_string())
+        .bind(run.trace_id.to_string())
+        .bind(run.node_id.to_string())
+        .bind(&run.run_id)
+        .bind(&run.server_url)
+        .bind(&run.vault_key)
+        .bind(&run.org)
+        .bind(&run.project)
+        .bind(&run.domain)
+        .bind(&run.task_name)
+        .bind(&run.task_version)
+        .bind(&run.input_hash)
+        .bind(poll_seconds)
+        .bind(run.max_wait_at)
+        .bind(run.created_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted == 1 {
+            tx.commit().await?;
+            return Ok(FlyteRunCreateOutcome::Created);
+        }
+        let existing: Option<PgFlyteRunRow> = sqlx::query_as(
+            "SELECT workspace_id, flow_id, trace_id, node_id, run_id, server_url, vault_key, org, project, domain, task_name, task_version, input_hash, status, phase, output_uri, poll_seconds, max_wait_at, created_at FROM flyte_runs WHERE workspace_id = $1 AND (run_id = $2 OR (flow_id = $3 AND trace_id = $4 AND node_id = $5)) LIMIT 1",
+        )
+        .bind(run.workspace_id.to_string())
+        .bind(&run.run_id)
+        .bind(run.flow_id.to_string())
+        .bind(run.trace_id.to_string())
+        .bind(run.node_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        let Some(existing) = existing.map(PgFlyteRunRow::into_record).transpose()? else {
+            return Ok(FlyteRunCreateOutcome::Conflict);
+        };
+        let matches = existing.run_id == run.run_id
+            && existing.flow_id == run.flow_id
+            && existing.trace_id == run.trace_id
+            && existing.node_id == run.node_id
+            && existing.server_url == run.server_url
+            && existing.vault_key == run.vault_key
+            && existing.org == run.org
+            && existing.project == run.project
+            && existing.domain == run.domain
+            && existing.task_name == run.task_name
+            && existing.task_version == run.task_version
+            && existing.input_hash == run.input_hash
+            && existing.poll_seconds == run.poll_seconds;
+        if matches {
+            Ok(FlyteRunCreateOutcome::Existing(Box::new(existing)))
+        } else {
+            Ok(FlyteRunCreateOutcome::Conflict)
+        }
+    }
+
+    async fn flyte_run_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        run_id: &str,
+    ) -> Result<Option<FlyteRunRecord>, StorageError> {
+        let row: Option<PgFlyteRunRow> = sqlx::query_as(
+            "SELECT workspace_id, flow_id, trace_id, node_id, run_id, server_url, vault_key, org, project, domain, task_name, task_version, input_hash, status, phase, output_uri, poll_seconds, max_wait_at, created_at FROM flyte_runs WHERE workspace_id = $1 AND run_id = $2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(PgFlyteRunRow::into_record).transpose()
+    }
+
+    async fn update_flyte_run(&self, update: FlyteRunUpdate<'_>) -> Result<bool, StorageError> {
+        let FlyteRunUpdate {
+            workspace_id,
+            flow_id,
+            trace_id,
+            node_id,
+            status,
+            phase,
+            output_uri,
+        } = update;
+        Ok(sqlx::query(
+            "UPDATE flyte_runs SET status = CASE WHEN status IN ('succeeded', 'failed', 'aborted', 'timed_out') THEN status ELSE $5 END, phase = CASE WHEN status IN ('succeeded', 'failed', 'aborted', 'timed_out') THEN phase ELSE $6 END, output_uri = COALESCE($7, output_uri) WHERE workspace_id = $1 AND flow_id = $2 AND trace_id = $3 AND node_id = $4",
+        )
+        .bind(workspace_id.to_string())
+        .bind(flow_id.to_string())
+        .bind(trace_id.to_string())
+        .bind(node_id.to_string())
+        .bind(status.as_str())
+        .bind(phase)
+        .bind(output_uri)
+        .execute(&self.pool)
+        .await?
+        .rows_affected() == 1)
     }
     async fn bind_resonate_promise(
         &self,
@@ -1611,6 +2026,19 @@ impl FlowRepository for PgStorage {
 
 fn parse_uuid(s: &str) -> Result<Uuid, StorageError> {
     Uuid::parse_str(s).map_err(|e| StorageError::Serialization(e.to_string()))
+}
+
+fn parse_checkpoint(
+    ciphertext: Option<Vec<u8>>,
+    nonce: Option<Vec<u8>>,
+) -> Result<Option<EncryptedFlowCheckpoint>, StorageError> {
+    match (ciphertext, nonce) {
+        (Some(ciphertext), Some(nonce)) => Ok(Some(EncryptedFlowCheckpoint { ciphertext, nonce })),
+        (None, None) => Ok(None),
+        _ => Err(StorageError::Serialization(
+            "incomplete encrypted checkpoint".into(),
+        )),
+    }
 }
 
 fn parse_flows(

@@ -4,7 +4,7 @@
 //! WASM nodes only receive temporary tokens, never the actual key.
 
 use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
     Aes256Gcm, Nonce,
 };
 use sha2::{Digest, Sha256};
@@ -101,6 +101,47 @@ impl VaultCrypto {
         self.cipher
             .decrypt(nonce, ciphertext)
             .map_err(|e| StorageError::Encryption(format!("Decryption failed: {}", e)))
+    }
+
+    /// Encrypts plaintext with authenticated but unencrypted contextual data.
+    pub fn encrypt_with_aad(
+        &self,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), StorageError> {
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|error| StorageError::Encryption(format!("Encryption failed: {error}")))?;
+        Ok((ciphertext, nonce.to_vec()))
+    }
+
+    /// Decrypts ciphertext only when its authenticated context matches.
+    pub fn decrypt_with_aad(
+        &self,
+        ciphertext: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, StorageError> {
+        if nonce.len() != 12 {
+            return Err(StorageError::Encryption("Invalid nonce length".to_string()));
+        }
+        self.cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|error| StorageError::Encryption(format!("Decryption failed: {error}")))
     }
 
     /// Builds the temporary token handed to WASM nodes:
@@ -356,6 +397,23 @@ mod tests {
         // Both decrypt to the same plaintext
         assert_eq!(crypto.decrypt(&ct1, &n1).unwrap(), plaintext);
         assert_eq!(crypto.decrypt(&ct2, &n2).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn checkpoint_ciphertext_is_bound_to_its_associated_context() {
+        let crypto = VaultCrypto::from_secret("test-checkpoint-key");
+        let context = b"workspace:job";
+        let (ciphertext, nonce) = crypto.encrypt_with_aad(b"checkpoint", context).unwrap();
+
+        assert_eq!(
+            crypto
+                .decrypt_with_aad(&ciphertext, &nonce, context)
+                .unwrap(),
+            b"checkpoint"
+        );
+        assert!(crypto
+            .decrypt_with_aad(&ciphertext, &nonce, b"other-workspace:job")
+            .is_err());
     }
 
     #[test]

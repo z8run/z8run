@@ -11,9 +11,10 @@ use z8run_storage::migration::{
 };
 use z8run_storage::postgres::PgStorage;
 use z8run_storage::repository::{
-    personal_workspace_id, ExecutionRepository, FlowJobState, FlowRepository, FlowSchedule,
-    HookRoute, IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunState,
-    InviteAcceptOutcome, NewFlowJob, NewInvite, NewOpenApiSpec, ResonatePromiseBinding, UserRecord,
+    personal_workspace_id, EncryptedFlowCheckpoint, ExecutionRepository, FlowJobState,
+    FlowRepository, FlowSchedule, FlyteRunCreateOutcome, FlyteRunState, FlyteRunUpdate, HookRoute,
+    IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunState, InviteAcceptOutcome,
+    NewFlowJob, NewFlyteRun, NewInvite, NewOpenApiSpec, ResonatePromiseBinding, UserRecord,
     UserRepository, WorkspaceHookMatch, WorkspaceRepository, WorkspaceRole,
 };
 use z8run_storage::StorageError;
@@ -382,6 +383,91 @@ async fn execution_terminal_states_and_startup_reconciliation() {
     assert_eq!(status(expired).await.0, "interrupted");
     assert_eq!(status(legacy).await.0, "running");
     assert_eq!(status(live).await.0, "running");
+}
+
+#[tokio::test]
+async fn flyte_run_registry_is_idempotent_workspace_scoped_and_terminal() {
+    let pg = pg_or_skip!();
+    let user_id = owner(&pg).await;
+    let workspace_id = personal_workspace_id(user_id);
+    let other_workspace_id = personal_workspace_id(owner(&pg).await);
+    let flow = Flow::new("flyte registry");
+    pg.save_flow_in_workspace(workspace_id, &flow, Some(user_id))
+        .await
+        .unwrap();
+    let trace_id = Uuid::now_v7();
+    let node_id = Uuid::now_v7();
+    let run_id = format!("flyte-{}", Uuid::now_v7());
+    let now = chrono::Utc::now();
+    let run = NewFlyteRun {
+        workspace_id,
+        flow_id: flow.id,
+        trace_id,
+        node_id,
+        run_id: run_id.clone(),
+        server_url: "https://flyte.example.test".into(),
+        vault_key: "flyte-token".into(),
+        org: "acme".into(),
+        project: "analytics".into(),
+        domain: "development".into(),
+        task_name: "summarize".into(),
+        task_version: "v3".into(),
+        input_hash: "input-hash".into(),
+        poll_seconds: 5,
+        max_wait_at: now + chrono::Duration::hours(24),
+        created_at: now,
+    };
+    assert_eq!(
+        pg.begin_flyte_run(run.clone()).await.unwrap(),
+        FlyteRunCreateOutcome::Created
+    );
+    assert!(matches!(
+        pg.begin_flyte_run(run.clone()).await.unwrap(),
+        FlyteRunCreateOutcome::Existing(_)
+    ));
+    let mut changed = run;
+    changed.input_hash = "different-input".into();
+    assert_eq!(
+        pg.begin_flyte_run(changed).await.unwrap(),
+        FlyteRunCreateOutcome::Conflict
+    );
+    assert!(pg
+        .flyte_run_in_workspace(other_workspace_id, &run_id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(pg
+        .update_flyte_run(FlyteRunUpdate {
+            workspace_id,
+            flow_id: flow.id,
+            trace_id,
+            node_id,
+            status: FlyteRunState::Succeeded,
+            phase: "ACTION_PHASE_SUCCEEDED",
+            output_uri: Some("s3://result"),
+        })
+        .await
+        .unwrap());
+    assert!(pg
+        .update_flyte_run(FlyteRunUpdate {
+            workspace_id,
+            flow_id: flow.id,
+            trace_id,
+            node_id,
+            status: FlyteRunState::Running,
+            phase: "ACTION_PHASE_RUNNING",
+            output_uri: None,
+        })
+        .await
+        .unwrap());
+    let record = pg
+        .flyte_run_in_workspace(workspace_id, &run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, FlyteRunState::Succeeded);
+    assert_eq!(record.phase.as_deref(), Some("ACTION_PHASE_SUCCEEDED"));
+    assert_eq!(record.output_uri.as_deref(), Some("s3://result"));
 }
 
 #[tokio::test]
@@ -1511,6 +1597,42 @@ async fn flow_jobs_claim_once_and_dedupe_concurrent_schedule_ticks() {
     };
     assert_eq!(claim.job_id, manual_id);
     assert_eq!(claim.trace_id, manual_id);
+    let waiting_id = Uuid::now_v7();
+    pg.enqueue_flow_job(NewFlowJob {
+        job_id: waiting_id,
+        workspace_id,
+        flow_id: flow.id,
+        snapshot: flow.clone(),
+        trigger_node_id: None,
+        trigger_payload: None,
+        scheduled_at: None,
+    })
+    .await
+    .unwrap();
+    let waiting_now = chrono::Utc::now();
+    let waiting_claim = pg
+        .claim_flow_job(
+            "wait-worker",
+            waiting_now,
+            waiting_now + chrono::Duration::seconds(60),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting_claim.job_id, waiting_id);
+    assert!(pg
+        .suspend_flow_job(
+            waiting_id,
+            "wait-worker",
+            EncryptedFlowCheckpoint {
+                ciphertext: vec![1],
+                nonce: vec![2],
+            },
+            waiting_now + chrono::Duration::seconds(5),
+            waiting_now,
+        )
+        .await
+        .unwrap());
 
     let fire_at = chrono::Utc::now() - chrono::Duration::seconds(2);
     let schedule = FlowSchedule {
@@ -1563,7 +1685,7 @@ async fn flow_jobs_claim_once_and_dedupe_concurrent_schedule_ticks() {
         pg.stop_flow_jobs_in_workspace(workspace_id, flow.id, chrono::Utc::now())
             .await
             .unwrap(),
-        2
+        3
     );
     assert!(pg
         .flow_job_cancel_requested(claim.job_id, worker_id)
@@ -1586,6 +1708,14 @@ async fn flow_jobs_claim_once_and_dedupe_concurrent_schedule_ticks() {
         .await
         .unwrap();
     assert_eq!(status, "stopped");
+    let (waiting_status, checkpoint): (String, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT status, checkpoint_ciphertext FROM flow_jobs WHERE job_id = $1")
+            .bind(waiting_id.to_string())
+            .fetch_one(pg.pool())
+            .await
+            .unwrap();
+    assert_eq!(waiting_status, "stopped");
+    assert!(checkpoint.is_none());
     assert!(pg
         .get_deployment_in_workspace(workspace_id, flow.id)
         .await

@@ -14,6 +14,7 @@ const STATUS_STYLES: Record<string, string> = {
   success: "border-green-400 shadow-green-500/20 shadow-md",
   error: "border-red-500 shadow-red-500/20 shadow-md",
   disabled: "border-slate-700 opacity-50",
+  waiting_external: "border-amber-400 shadow-amber-500/20 shadow-md",
 };
 
 /*

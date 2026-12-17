@@ -254,6 +254,32 @@ export const NODE_DEFINITIONS: NodeDefinition[] = [
       timeoutMs: 30_000,
     },
   },
+
+  {
+    type: "flyte2",
+    label: "Flyte 2 Task",
+    category: "process",
+    icon: "Plug",
+    description: "Run a pinned Flyte 2 task through its workspace gateway",
+    inputs: [{ id: "input", name: "Input", type: "any" }],
+    outputs: [
+      { id: "output", name: "Output", type: "any" },
+      { id: "error", name: "Error", type: "any" },
+    ],
+    defaultConfig: {
+      serverUrl: "",
+      bearerToken: "",
+      org: "",
+      project: "",
+      domain: "development",
+      taskName: "",
+      taskVersion: "",
+      inputs: {},
+      waitForCompletion: true,
+      pollSeconds: 5,
+      maxWaitHours: 24,
+    },
+  },
   {
     type: "resonate",
     label: "Resonate",

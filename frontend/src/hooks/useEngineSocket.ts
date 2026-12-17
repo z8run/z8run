@@ -60,6 +60,10 @@ function applyNodeEvent(event: EngineEvent, nodeMap: NodeMap) {
     setNodeStatus(canvasId, "running");
   } else if (event.type === "node_completed") {
     setNodeStatus(canvasId, "success");
+  } else if (event.type === "node_waiting_external") {
+    setNodeStatus(canvasId, "waiting_external");
+  } else if (event.type === "node_external_resolved") {
+    setNodeStatus(canvasId, "success");
   } else if (event.type === "node_skipped") {
     setNodeStatus(canvasId, "disabled");
   } else if (event.type === "node_error") {
@@ -162,7 +166,8 @@ export const useEngineStore = create<EngineStore>((set, get) => ({
     } else if (
       event.type === "flow_completed" ||
       event.type === "flow_error" ||
-      event.type === "flow_stopped"
+      event.type === "flow_stopped" ||
+      event.type === "flow_queue_stopped"
     ) {
       set({ running: false });
       // Keep success/error visible for 4 seconds, then reset to idle

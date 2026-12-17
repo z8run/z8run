@@ -15,11 +15,12 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tracing::warn;
 use uuid::Uuid;
-use z8run_core::engine::ExecutionOutcome;
+use z8run_core::engine::{ExecutionOutcome, FlowExecutionCheckpoint};
+use z8run_core::flow::Flow;
 use z8run_core::message::FlowMessage;
 use z8run_storage::repository::{
     IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState,
-    IntegrationRunStatus,
+    IntegrationRunStatus, NewFlowContinuation,
 };
 
 use crate::error::ApiError;
@@ -63,6 +64,15 @@ const LEASE_REFRESH: Duration = Duration::from_secs(15);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
+
+enum IntegrationExecution {
+    Terminal(ExecutionOutcome),
+    Suspended {
+        checkpoint: Box<FlowExecutionCheckpoint>,
+        snapshot: Box<Flow>,
+        trigger_node_id: String,
+    },
+}
 /// Public, signed connector ingress. It intentionally does not use JWT or
 /// cookie-origin middleware; the raw event body is authenticated with HMAC.
 pub fn public_routes() -> Router<Arc<AppState>> {
@@ -382,7 +392,7 @@ pub fn spawn_worker(state: Arc<AppState>) -> JoinHandle<()> {
 
 async fn process_claimed_run(state: Arc<AppState>, worker_id: &str, run: IntegrationRunClaim) {
     let run_id = run.run_id;
-    let execution = execute_run(&state, run);
+    let execution = execute_run(&state, &run);
     tokio::pin!(execution);
     let mut refresh = time::interval_at(Instant::now() + LEASE_REFRESH, LEASE_REFRESH);
     let mut lease_lost = false;
@@ -412,18 +422,90 @@ async fn process_claimed_run(state: Arc<AppState>, worker_id: &str, run: Integra
         return;
     }
 
+    let outcome = match outcome {
+        Ok(IntegrationExecution::Suspended {
+            checkpoint,
+            snapshot,
+            trigger_node_id,
+        }) => {
+            let now = Utc::now();
+            let next_poll_at = match crate::flow_jobs::checkpoint_next_poll_at(&checkpoint) {
+                Ok(next_poll_at) => next_poll_at,
+                Err(_) => {
+                    warn!(run_id = %run_id, "Suspended connector flow has an invalid checkpoint");
+                    return;
+                }
+            };
+            let checkpoint = match crate::flow_jobs::seal_checkpoint(
+                &state,
+                run.workspace_id,
+                run.run_id,
+                &checkpoint,
+            ) {
+                Ok(checkpoint) => checkpoint,
+                Err(_) => {
+                    warn!(run_id = %run_id, "Could not encrypt suspended connector flow checkpoint");
+                    return;
+                }
+            };
+            let continuation = NewFlowContinuation {
+                job_id: Uuid::now_v7(),
+                trace_id: run.run_id,
+                workspace_id: run.workspace_id,
+                flow_id: run.flow_id,
+                snapshot: *snapshot,
+                trigger_node_id: Some(trigger_node_id),
+                checkpoint,
+                next_poll_at,
+                integration_run_id: Some(run.run_id),
+            };
+            match state
+                .storage
+                .enqueue_integration_flow_continuation(continuation, worker_id, now)
+                .await
+            {
+                Ok(true) => return,
+                Ok(false) => {
+                    warn!(run_id = %run_id, "Connector lease expired before continuation was saved");
+                    return;
+                }
+                Err(_) => {
+                    warn!(run_id = %run_id, "Could not atomically save connector continuation");
+                    return;
+                }
+            }
+        }
+        Ok(IntegrationExecution::Terminal(outcome)) => outcome,
+        Err(_) => {
+            let now = Utc::now();
+            match state
+                .storage
+                .complete_integration_run(
+                    run_id,
+                    worker_id,
+                    IntegrationRunState::Failed,
+                    now,
+                    Some("Flow could not be started"),
+                    now,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(run_id = %run_id, "Integration run lease expired before finalization")
+                }
+                Err(_) => warn!(run_id = %run_id, "Integration worker could not finalize a run"),
+            }
+            return;
+        }
+    };
     let (status, error) = match outcome {
-        Ok(ExecutionOutcome::Completed) => (IntegrationRunState::Completed, None),
-        Ok(ExecutionOutcome::Failed(_)) => {
-            (IntegrationRunState::Failed, Some("Flow execution failed"))
+        ExecutionOutcome::Completed => (IntegrationRunState::Completed, None),
+        ExecutionOutcome::Failed(_) => (IntegrationRunState::Failed, Some("Flow execution failed")),
+        ExecutionOutcome::Stopped => (IntegrationRunState::Failed, Some("Flow execution stopped")),
+        ExecutionOutcome::Suspended(_) => {
+            (IntegrationRunState::Failed, Some("Invalid flow suspension"))
         }
-        Ok(ExecutionOutcome::Stopped) => {
-            (IntegrationRunState::Failed, Some("Flow execution stopped"))
-        }
-        Err(_) => (
-            IntegrationRunState::Failed,
-            Some("Flow could not be started"),
-        ),
     };
     let now = Utc::now();
     match state
@@ -439,8 +521,8 @@ async fn process_claimed_run(state: Arc<AppState>, worker_id: &str, run: Integra
 
 async fn execute_run(
     state: &AppState,
-    run: IntegrationRunClaim,
-) -> Result<ExecutionOutcome, &'static str> {
+    run: &IntegrationRunClaim,
+) -> Result<IntegrationExecution, &'static str> {
     let snapshot = state
         .storage
         .get_deployment_revision_in_workspace(run.workspace_id, run.flow_id, run.revision_id)
@@ -453,6 +535,7 @@ async fn execute_run(
         return Err("Pinned trigger is invalid");
     }
     let route = &hook_routes[0];
+    let trigger_node_id = route.node_id.clone();
     let (mut flow, id_map) = routes::canvas_to_flow(
         &snapshot,
         run.workspace_id,
@@ -462,7 +545,7 @@ async fn execute_run(
     .await
     .map_err(|_| "Pinned flow could not be compiled")?;
     let trigger_id = id_map
-        .get(&route.node_id)
+        .get(&trigger_node_id)
         .copied()
         .ok_or("Pinned trigger was not found")?;
     routes::restrict_to_trigger(&mut flow, trigger_id);
@@ -472,12 +555,20 @@ async fn execute_run(
         "path": route.path,
         "headers": Map::<String, Value>::new(),
         "query": Map::<String, Value>::new(),
-        "body": run.event_body,
+        "body": run.event_body.clone(),
     });
     let trigger_message = FlowMessage::new(Uuid::nil(), "hook", trigger_payload, run.run_id);
-    state
+    let outcome = state
         .engine
-        .execute_with_trigger_and_wait(flow, trigger_message)
+        .execute_durable_and_wait(flow, Some(trigger_message), run.run_id)
         .await
-        .map_err(|_| "Flow could not be started")
+        .map_err(|_| "Flow could not be started")?;
+    match outcome {
+        ExecutionOutcome::Suspended(checkpoint) => Ok(IntegrationExecution::Suspended {
+            checkpoint: Box::new(checkpoint),
+            snapshot: Box::new(snapshot),
+            trigger_node_id,
+        }),
+        outcome => Ok(IntegrationExecution::Terminal(outcome)),
+    }
 }

@@ -26,6 +26,10 @@ pub struct AppState {
     pub vault: Arc<dyn CredentialVault>,
     /// Workspace-scoped Resonate HTTP and promise-binding gateway.
     pub(crate) resonate_gateway: Arc<crate::resonate::ApiResonateGateway>,
+    /// API-owned durable Flyte 2 run gateway.
+    pub(crate) flyte2_gateway: Arc<crate::flyte2::ApiFlyte2Gateway>,
+    /// Encryption key for durable execution checkpoints, derived from the persistent JWT secret.
+    pub(crate) checkpoint_crypto: z8run_storage::credential_vault::VaultCrypto,
     /// Workspace vault and Kubernetes gateway for isolated script Jobs.
     pub(crate) script_gateway: Arc<crate::script_jobs::ApiScriptGateway>,
     /// Secret for signing JWT tokens.
@@ -77,6 +81,12 @@ impl AppState {
         let script_gateway = Arc::new(crate::script_jobs::ApiScriptGateway::from_env(Arc::clone(
             &vault,
         )));
+        let flyte2_gateway = Arc::new(crate::flyte2::ApiFlyte2Gateway::new(
+            Arc::clone(&storage),
+            Arc::clone(&vault),
+        ));
+        let checkpoint_crypto =
+            z8run_storage::credential_vault::VaultCrypto::from_secret(&jwt_secret);
         let responders: WebhookResponders = Arc::new(RwLock::new(HashMap::new()));
         http_out::init_webhook_responders(Arc::clone(&responders));
 
@@ -113,6 +123,8 @@ impl AppState {
             executions,
             vault,
             resonate_gateway,
+            flyte2_gateway,
+            checkpoint_crypto,
             script_gateway,
             jwt_secret,
             port,
@@ -135,6 +147,17 @@ impl AppState {
             .register_node_type(Arc::new(
                 z8run_core::nodes::resonate::ResonateNodeFactory::new(gateway),
             ))
+            .await;
+    }
+
+    /// Registers the stateful Flyte 2 executor after built-in nodes.
+    pub async fn register_flyte2_node(&self) {
+        let gateway: Arc<dyn z8run_core::flyte2::Flyte2Gateway> =
+            Arc::clone(&self.flyte2_gateway) as Arc<dyn z8run_core::flyte2::Flyte2Gateway>;
+        self.engine
+            .register_node_type(Arc::new(z8run_core::nodes::flyte2::Flyte2NodeFactory::new(
+                gateway,
+            )))
             .await;
     }
 

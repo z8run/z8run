@@ -8,6 +8,7 @@ pub mod egress;
 pub mod engine;
 pub mod error;
 pub mod flow;
+pub mod flyte2;
 pub mod mcp;
 pub mod message;
 pub mod node;

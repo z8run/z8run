@@ -17,6 +17,7 @@ pub mod delay;
 pub mod duckle;
 pub mod embeddings;
 pub mod filter;
+pub mod flyte2;
 pub mod function;
 pub mod http_in;
 pub mod http_out;

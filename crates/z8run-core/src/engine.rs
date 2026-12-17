@@ -15,12 +15,94 @@ use crate::flow::{Flow, FlowStatus};
 use crate::message::FlowMessage;
 use crate::scheduler::ExecutionPlan;
 
+/// Result of one node invocation. A suspension has made a durable external
+/// request but has not produced graph outputs yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeProcessResult {
+    Continue(Vec<FlowMessage>),
+    Suspend {
+        token: serde_json::Value,
+        input: FlowMessage,
+    },
+}
+
 /// Terminal result of an awaited flow execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionOutcome {
     Completed,
     Failed(String),
     Stopped,
+    Suspended(FlowExecutionCheckpoint),
+}
+
+/// Serializable state at a completed graph-step boundary.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FlowExecutionCheckpoint {
+    /// The first step not yet executed.
+    pub next_step: usize,
+    /// Messages already emitted by completed nodes, addressed to downstream nodes.
+    pub pending_messages: Vec<PendingFlowMessage>,
+    /// External node calls whose outputs have not yet been resolved.
+    pub suspended: Vec<SuspendedNodeInvocation>,
+    /// Nodes whose external calls resolved since the previous execution step.
+    #[serde(default)]
+    pub resolved_external_nodes: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PendingFlowMessage {
+    pub target_node_id: Uuid,
+    pub message: FlowMessage,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SuspendedNodeInvocation {
+    pub node_id: Uuid,
+    pub input: FlowMessage,
+    pub token: serde_json::Value,
+}
+
+struct PlanExecutionOptions<'a> {
+    supports_suspension: bool,
+    checkpoint: Option<&'a FlowExecutionCheckpoint>,
+}
+
+impl FlowExecutionCheckpoint {
+    /// Resolves one external call and queues its outputs for the next step.
+    pub fn resolve_suspension(
+        &mut self,
+        flow: &Flow,
+        node_id: Uuid,
+        input_message_id: Uuid,
+        outputs: Vec<FlowMessage>,
+    ) -> bool {
+        let Some(index) = self
+            .suspended
+            .iter()
+            .position(|call| call.node_id == node_id && call.input.id == input_message_id)
+        else {
+            return false;
+        };
+        self.suspended.remove(index);
+        if !self.suspended.iter().any(|call| call.node_id == node_id)
+            && !self.resolved_external_nodes.contains(&node_id)
+        {
+            self.resolved_external_nodes.push(node_id);
+            self.resolved_external_nodes.sort_unstable();
+        }
+        let outgoing = flow.outgoing_edges(node_id);
+        for message in outputs {
+            for edge in &outgoing {
+                if message.source_port == edge.from_port || outgoing.len() == 1 {
+                    self.pending_messages.push(PendingFlowMessage {
+                        target_node_id: edge.to_node,
+                        message: message.clone(),
+                    });
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Event emitted by the engine during execution.
@@ -38,6 +120,11 @@ pub enum EngineEvent {
         /// Truncated output payload for UI display (first output message).
         output_preview: Option<serde_json::Value>,
     },
+
+    /// A node invocation is waiting for an external operation to finish.
+    NodeWaitingExternal { flow_id: Uuid, node_id: Uuid },
+    /// An external node invocation resolved and its flow is resuming.
+    NodeExternalResolved { flow_id: Uuid, node_id: Uuid },
     /// A node was skipped (received no message in a conditional branch).
     NodeSkipped { flow_id: Uuid, node_id: Uuid },
     /// A node failed.
@@ -94,6 +181,8 @@ impl EngineEvent {
             EngineEvent::FlowStarted { flow_id, .. }
             | EngineEvent::NodeStarted { flow_id, .. }
             | EngineEvent::NodeCompleted { flow_id, .. }
+            | EngineEvent::NodeWaitingExternal { flow_id, .. }
+            | EngineEvent::NodeExternalResolved { flow_id, .. }
             | EngineEvent::NodeSkipped { flow_id, .. }
             | EngineEvent::NodeError { flow_id, .. }
             | EngineEvent::MessageSent { flow_id, .. }
@@ -112,6 +201,11 @@ impl EngineEvent {
 pub trait NodeExecutor: Send + Sync {
     /// Processes a message and returns zero or more output messages.
     async fn process(&self, msg: FlowMessage) -> Z8Result<Vec<FlowMessage>>;
+    /// Processes a message that may suspend at a durable external boundary.
+    /// Existing nodes keep their ordinary output behavior by default.
+    async fn process_with_control(&self, msg: FlowMessage) -> Z8Result<NodeProcessResult> {
+        self.process(msg).await.map(NodeProcessResult::Continue)
+    }
 
     /// Initializes the node with its configuration.
     async fn configure(&mut self, config: serde_json::Value) -> Z8Result<()>;
@@ -421,6 +515,15 @@ impl FlowEngine {
         self.event_tx.subscribe()
     }
 
+    /// Publishes a terminal error for a durable execution that failed outside the engine task.
+    pub fn report_durable_error(&self, flow_id: Uuid, trace_id: Uuid, error: impl Into<String>) {
+        let _ = self.event_tx.send(EngineEvent::FlowError {
+            flow_id,
+            trace_id,
+            error: error.into(),
+        });
+    }
+
     /// Compiles and executes a flow.
     #[instrument(skip(self, flow), fields(flow_id = %flow.id, flow_name = %flow.name))]
     pub async fn execute(&self, flow: Flow) -> Z8Result<Uuid> {
@@ -435,7 +538,8 @@ impl FlowEngine {
         flow: Flow,
         trigger_msg: Option<FlowMessage>,
     ) -> Z8Result<Uuid> {
-        self.start_execution(flow, trigger_msg, None, None).await
+        self.start_execution(flow, trigger_msg, None, None, None, false)
+            .await
     }
 
     /// Executes a flow with a trigger message and waits for its terminal outcome.
@@ -446,7 +550,7 @@ impl FlowEngine {
         trigger_msg: FlowMessage,
     ) -> Z8Result<ExecutionOutcome> {
         let (tx, rx) = oneshot::channel();
-        self.start_execution(flow, Some(trigger_msg), Some(tx), None)
+        self.start_execution(flow, Some(trigger_msg), Some(tx), None, None, false)
             .await?;
         rx.await
             .map_err(|_| Z8Error::Internal("execution task ended without an outcome".into()))
@@ -460,7 +564,35 @@ impl FlowEngine {
         trace_id: Uuid,
     ) -> Z8Result<ExecutionOutcome> {
         let (tx, rx) = oneshot::channel();
-        self.start_execution(flow, trigger, Some(tx), Some(trace_id))
+        self.start_execution(flow, trigger, Some(tx), Some(trace_id), None, false)
+            .await?;
+        rx.await
+            .map_err(|_| Z8Error::Internal("execution task ended without an outcome".into()))
+    }
+
+    /// Executes a durable flow job and permits nodes to suspend at external boundaries.
+    pub async fn execute_durable_and_wait(
+        &self,
+        flow: Flow,
+        trigger: Option<FlowMessage>,
+        trace_id: Uuid,
+    ) -> Z8Result<ExecutionOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.start_execution(flow, trigger, Some(tx), Some(trace_id), None, true)
+            .await?;
+        rx.await
+            .map_err(|_| Z8Error::Internal("execution task ended without an outcome".into()))
+    }
+
+    /// Resumes a durable execution from a completed-step checkpoint.
+    pub async fn execute_resumed_and_wait(
+        &self,
+        flow: Flow,
+        trace_id: Uuid,
+        checkpoint: FlowExecutionCheckpoint,
+    ) -> Z8Result<ExecutionOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.start_execution(flow, None, Some(tx), Some(trace_id), Some(checkpoint), true)
             .await?;
         rx.await
             .map_err(|_| Z8Error::Internal("execution task ended without an outcome".into()))
@@ -472,6 +604,8 @@ impl FlowEngine {
         trigger_msg: Option<FlowMessage>,
         done: Option<oneshot::Sender<ExecutionOutcome>>,
         forced_trace_id: Option<Uuid>,
+        resume: Option<FlowExecutionCheckpoint>,
+        supports_suspension: bool,
     ) -> Z8Result<Uuid> {
         let trace_id = forced_trace_id.unwrap_or_else(|| {
             trigger_msg
@@ -480,6 +614,10 @@ impl FlowEngine {
                 .unwrap_or_else(Uuid::now_v7)
         });
         let flow_id = flow.id;
+        let resolved_external_nodes = resume
+            .as_ref()
+            .map(|checkpoint| checkpoint.resolved_external_nodes.clone())
+            .unwrap_or_default();
 
         info!("Compiling execution plan");
         let plan = ExecutionPlan::compile(&flow)?;
@@ -520,18 +658,27 @@ impl FlowEngine {
         // Execute in background
         tokio::spawn(async move {
             let start = std::time::Instant::now();
+            for node_id in resolved_external_nodes {
+                let _ = engine
+                    .event_tx
+                    .send(EngineEvent::NodeExternalResolved { flow_id, node_id });
+            }
 
             let result = engine
-                .execute_plan(&flow_clone, &plan, trace_id, trigger_msg.as_ref(), &cancel)
+                .execute_plan(
+                    &flow_clone,
+                    &plan,
+                    trace_id,
+                    trigger_msg.as_ref(),
+                    &cancel,
+                    PlanExecutionOptions {
+                        supports_suspension,
+                        checkpoint: resume.as_ref(),
+                    },
+                )
                 .await;
 
             let outcome = if cancel.is_cancelled() {
-                // Stopped by the user or by a caller that gave up (webhook
-                // timeout). `stop()`/`cancel_execution()` already set the
-                // status to `Stopped`; don't override it with Completed/Error,
-                // but do emit a terminal event so the execution history
-                // doesn't show it as running forever (R-02). The entry is
-                // still removed below (FUNC-005).
                 info!(flow_id = %flow_id, "Flow execution cancelled");
                 let _ = engine.event_tx.send(EngineEvent::FlowStopped {
                     flow_id,
@@ -541,7 +688,7 @@ impl FlowEngine {
                 ExecutionOutcome::Stopped
             } else {
                 match result {
-                    Ok(()) => {
+                    Ok(None) => {
                         let duration_ms = start.elapsed().as_millis() as u64;
                         info!(duration_ms, "Flow completed successfully");
                         let _ = engine.event_tx.send(EngineEvent::FlowCompleted {
@@ -554,17 +701,23 @@ impl FlowEngine {
                             .await;
                         ExecutionOutcome::Completed
                     }
-                    Err(e) => {
-                        error!(error = %e, "Flow failed");
+                    Ok(Some(checkpoint)) => {
+                        engine
+                            .set_execution_status(trace_id, FlowStatus::Paused)
+                            .await;
+                        ExecutionOutcome::Suspended(checkpoint)
+                    }
+                    Err(error) => {
+                        error!(error = %error, "Flow failed");
                         let _ = engine.event_tx.send(EngineEvent::FlowError {
                             flow_id,
                             trace_id,
-                            error: e.to_string(),
+                            error: error.to_string(),
                         });
                         engine
                             .set_execution_status(trace_id, FlowStatus::Error)
                             .await;
-                        ExecutionOutcome::Failed(e.to_string())
+                        ExecutionOutcome::Failed(error.to_string())
                     }
                 }
             };
@@ -591,7 +744,12 @@ impl FlowEngine {
         trace_id: Uuid,
         trigger_msg: Option<&FlowMessage>,
         cancel: &CancelHandle,
-    ) -> Z8Result<()> {
+        options: PlanExecutionOptions<'_>,
+    ) -> Z8Result<Option<FlowExecutionCheckpoint>> {
+        let PlanExecutionOptions {
+            supports_suspension,
+            checkpoint,
+        } = options;
         // Communication channels between nodes: node_id -> sender
         let mut channels: HashMap<Uuid, mpsc::Sender<FlowMessage>> = HashMap::new();
         let mut receivers: HashMap<Uuid, mpsc::Receiver<FlowMessage>> = HashMap::new();
@@ -610,9 +768,66 @@ impl FlowEngine {
                 receivers.insert(node.id, rx);
             }
         }
+        let start_step = checkpoint.map_or(0, |checkpoint| checkpoint.next_step);
+        if start_step > plan.steps.len() {
+            return Err(Z8Error::Internal(
+                "Flow checkpoint step exceeds the execution plan".into(),
+            ));
+        }
+        if let Some(checkpoint) = checkpoint {
+            if !checkpoint.suspended.is_empty() {
+                return Err(Z8Error::Internal(
+                    "Cannot resume a flow with unresolved external calls".into(),
+                ));
+            }
+            for pending in &checkpoint.pending_messages {
+                let Some(sender) = channels.get(&pending.target_node_id) else {
+                    return Err(Z8Error::Internal(
+                        "Flow checkpoint targets a missing node".into(),
+                    ));
+                };
+                sender
+                    .send(pending.message.clone())
+                    .await
+                    .map_err(|_| Z8Error::Internal("Flow checkpoint channel is closed".into()))?;
+            }
+        }
+
+        let step_by_node: HashMap<Uuid, usize> = plan
+            .steps
+            .iter()
+            .flat_map(|step| {
+                step.node_ids
+                    .iter()
+                    .map(move |node_id| (*node_id, step.step))
+            })
+            .collect();
+        let mut last_source_step = HashMap::new();
+        for edge in &flow.edges {
+            if channels.contains_key(&edge.to_node) {
+                if let Some(source_step) = step_by_node.get(&edge.from_node) {
+                    last_source_step
+                        .entry(edge.to_node)
+                        .and_modify(|last: &mut usize| *last = (*last).max(*source_step))
+                        .or_insert(*source_step);
+                }
+            }
+        }
+        let completed_targets: Vec<_> = channels
+            .keys()
+            .filter(|target| {
+                last_source_step
+                    .get(target)
+                    .is_none_or(|step| *step < start_step)
+            })
+            .copied()
+            .collect();
+        for target in completed_targets {
+            channels.remove(&target);
+        }
 
         // Execute each step of the plan
-        for step in &plan.steps {
+        for (step_index, step) in plan.steps.iter().enumerate().skip(start_step) {
             // FUNC-004: stop scheduling further nodes once cancellation is
             // requested. Returning early leaves the flow un-completed; the
             // driver task observes `cancel.is_cancelled()` and keeps the
@@ -623,7 +838,7 @@ impl FlowEngine {
                     step = step.step,
                     "Flow cancelled; not scheduling further steps"
                 );
-                return Ok(());
+                return Ok(None);
             }
 
             debug!(
@@ -667,6 +882,7 @@ impl FlowEngine {
 
                     // First output payload, captured for the UI preview.
                     let mut output_preview = None;
+                    let mut suspended = Vec::new();
 
                     if let Some(ref mut receiver) = rx {
                         // FUNC-007: process EVERY message this node received, not
@@ -680,7 +896,7 @@ impl FlowEngine {
                             // Channel closed with no message: inactive branch.
                             debug!(node_id = %node_id, "Node skipped (no message received)");
                             let _ = event_tx.send(EngineEvent::NodeSkipped { flow_id, node_id });
-                            return Ok(());
+                            return Ok(Vec::new());
                         };
 
                         let _ = event_tx.send(EngineEvent::NodeStarted { flow_id, node_id });
@@ -697,13 +913,34 @@ impl FlowEngine {
 
                         let mut next = Some(first_msg);
                         while let Some(msg) = next {
-                            let outputs = executor.process(msg).await?;
-                            if output_preview.is_none() {
-                                output_preview =
-                                    outputs.first().map(|m| truncate_payload(&m.payload));
+                            let result = if supports_suspension {
+                                executor.process_with_control(msg).await?
+                            } else {
+                                NodeProcessResult::Continue(executor.process(msg).await?)
+                            };
+                            match result {
+                                NodeProcessResult::Continue(outputs) => {
+                                    if output_preview.is_none() {
+                                        output_preview =
+                                            outputs.first().map(|m| truncate_payload(&m.payload));
+                                    }
+                                    dispatch_outputs(
+                                        &outputs,
+                                        &out_channels,
+                                        &event_tx,
+                                        flow_id,
+                                        node_id,
+                                    )
+                                    .await;
+                                }
+                                NodeProcessResult::Suspend { token, input } => {
+                                    suspended.push(SuspendedNodeInvocation {
+                                        node_id,
+                                        input,
+                                        token,
+                                    });
+                                }
                             }
-                            dispatch_outputs(&outputs, &out_channels, &event_tx, flow_id, node_id)
-                                .await;
                             next = receiver.recv().await;
                         }
                     } else {
@@ -732,21 +969,47 @@ impl FlowEngine {
                                 trace_id,
                             )
                         };
-                        let outputs = executor.process(root_msg).await?;
-                        output_preview = outputs.first().map(|m| truncate_payload(&m.payload));
-                        dispatch_outputs(&outputs, &out_channels, &event_tx, flow_id, node_id)
-                            .await;
+                        let result = if supports_suspension {
+                            executor.process_with_control(root_msg).await?
+                        } else {
+                            NodeProcessResult::Continue(executor.process(root_msg).await?)
+                        };
+                        match result {
+                            NodeProcessResult::Continue(outputs) => {
+                                output_preview =
+                                    outputs.first().map(|m| truncate_payload(&m.payload));
+                                dispatch_outputs(
+                                    &outputs,
+                                    &out_channels,
+                                    &event_tx,
+                                    flow_id,
+                                    node_id,
+                                )
+                                .await;
+                            }
+                            NodeProcessResult::Suspend { token, input } => {
+                                suspended.push(SuspendedNodeInvocation {
+                                    node_id,
+                                    input,
+                                    token,
+                                });
+                            }
+                        }
                     }
 
-                    let duration_us = start.elapsed().as_micros() as u64;
-                    let _ = event_tx.send(EngineEvent::NodeCompleted {
-                        flow_id,
-                        node_id,
-                        duration_us,
-                        output_preview,
-                    });
+                    if suspended.is_empty() {
+                        let _ = event_tx.send(EngineEvent::NodeCompleted {
+                            flow_id,
+                            node_id,
+                            duration_us: start.elapsed().as_micros() as u64,
+                            output_preview,
+                        });
+                    } else {
+                        let _ =
+                            event_tx.send(EngineEvent::NodeWaitingExternal { flow_id, node_id });
+                    }
 
-                    Ok::<(), Z8Error>(())
+                    Ok::<Vec<SuspendedNodeInvocation>, Z8Error>(suspended)
                 });
 
                 handles.push(handle);
@@ -756,6 +1019,7 @@ impl FlowEngine {
             // If `stop()` cancels mid-step, abort the in-flight node tasks so
             // their external calls / DB queries are not driven any further and
             // return promptly without scheduling the remaining steps.
+            let mut suspended_calls = Vec::new();
             let mut idx = 0;
             while idx < handles.len() {
                 let awaited = tokio::select! {
@@ -774,14 +1038,39 @@ impl FlowEngine {
                             flow_id = %flow.id,
                             "Flow cancelled; aborting in-flight node tasks"
                         );
-                        return Ok(());
+                        return Ok(None);
                     }
-                    Some(Ok(Ok(()))) => idx += 1,
+                    Some(Ok(Ok(calls))) => {
+                        suspended_calls.extend(calls);
+                        idx += 1;
+                    }
                     Some(Ok(Err(e))) => return Err(e),
                     Some(Err(e)) => {
                         return Err(Z8Error::Internal(format!("Task panicked: {}", e)));
                     }
                 }
+            }
+            if !suspended_calls.is_empty() {
+                let mut targets: Vec<_> = receivers.keys().copied().collect();
+                targets.sort_unstable();
+                let mut pending_messages = Vec::new();
+                for target_node_id in targets {
+                    if let Some(receiver) = receivers.get_mut(&target_node_id) {
+                        while let Ok(message) = receiver.try_recv() {
+                            pending_messages.push(PendingFlowMessage {
+                                target_node_id,
+                                message,
+                            });
+                        }
+                    }
+                }
+                suspended_calls.sort_by_key(|call| (call.node_id, call.input.id));
+                return Ok(Some(FlowExecutionCheckpoint {
+                    next_step: step_index + 1,
+                    pending_messages,
+                    suspended: suspended_calls,
+                    resolved_external_nodes: Vec::new(),
+                }));
             }
 
             // Drop the original senders for this step's outgoing targets.
@@ -791,15 +1080,17 @@ impl FlowEngine {
             // channel close → recv() returns None → they complete gracefully.
             // This is critical for conditional routing (switch/filter) where
             // only one branch receives a message.
-            for &node_id in &step.node_ids {
-                let outgoing = flow.outgoing_edges(node_id);
-                for edge in &outgoing {
-                    channels.remove(&edge.to_node);
-                }
+            let targets_to_close: Vec<_> = channels
+                .keys()
+                .filter(|target| last_source_step.get(target) == Some(&step_index))
+                .copied()
+                .collect();
+            for target in targets_to_close {
+                channels.remove(&target);
             }
         }
 
-        Ok(())
+        Ok(None)
     }
 
     /// Stops the execution of a flow.
@@ -999,6 +1290,123 @@ mod tests {
             events.recv().await.unwrap(),
             EngineEvent::FlowStarted { trace_id, .. } if trace_id == job_id
         ));
+    }
+
+    struct WaitFactory;
+    struct WaitExecutor;
+
+    #[async_trait::async_trait]
+    impl NodeExecutor for WaitExecutor {
+        async fn process(&self, _msg: FlowMessage) -> Z8Result<Vec<FlowMessage>> {
+            Ok(Vec::new())
+        }
+
+        async fn process_with_control(&self, msg: FlowMessage) -> Z8Result<NodeProcessResult> {
+            Ok(NodeProcessResult::Suspend {
+                token: serde_json::json!({ "run_id": "test-run" }),
+                input: msg,
+            })
+        }
+
+        async fn configure(&mut self, _config: serde_json::Value) -> Z8Result<()> {
+            Ok(())
+        }
+
+        async fn validate(&self) -> Z8Result<()> {
+            Ok(())
+        }
+
+        fn node_type(&self) -> &str {
+            "wait"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl NodeExecutorFactory for WaitFactory {
+        async fn create(&self, _config: serde_json::Value) -> Z8Result<Box<dyn NodeExecutor>> {
+            Ok(Box::new(WaitExecutor))
+        }
+
+        fn node_type(&self) -> &str {
+            "wait"
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_suspension_reports_external_wait_without_false_completion() {
+        let engine = FlowEngine::new();
+        engine.register_node_type(Arc::new(WaitFactory)).await;
+        let mut flow = Flow::new("External Wait");
+        let node = Node::new("Wait", "wait").with_input("input", PortType::Any);
+        let node_id = node.id;
+        flow.add_node(node);
+        let trace_id = Uuid::now_v7();
+        let mut events = engine.subscribe_events();
+
+        let outcome = engine
+            .execute_durable_and_wait(
+                flow,
+                Some(FlowMessage::new(
+                    node_id,
+                    "trigger",
+                    serde_json::json!({}),
+                    trace_id,
+                )),
+                trace_id,
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(outcome, ExecutionOutcome::Suspended(_)));
+        let mut saw_wait = false;
+        let mut saw_complete = false;
+        while let Ok(event) = events.try_recv() {
+            saw_wait |= matches!(event, EngineEvent::NodeWaitingExternal { node_id: id, .. } if id == node_id);
+            saw_complete |=
+                matches!(event, EngineEvent::NodeCompleted { node_id: id, .. } if id == node_id);
+        }
+        assert!(saw_wait, "suspended node did not report its waiting state");
+        assert!(!saw_complete, "suspended node was reported as completed");
+    }
+
+    #[test]
+    fn resolving_concurrent_calls_marks_node_complete_only_after_last_call() {
+        let mut flow = Flow::new("Concurrent External Calls");
+        let node = Node::new("Wait", "wait").with_input("input", PortType::Any);
+        let node_id = node.id;
+        flow.add_node(node);
+        let first = FlowMessage::new(node_id, "input", serde_json::json!({}), Uuid::now_v7());
+        let second = FlowMessage::new(node_id, "input", serde_json::json!({}), Uuid::now_v7());
+        let mut checkpoint = FlowExecutionCheckpoint {
+            next_step: 1,
+            pending_messages: Vec::new(),
+            suspended: vec![
+                SuspendedNodeInvocation {
+                    node_id,
+                    input: first.clone(),
+                    token: serde_json::json!({}),
+                },
+                SuspendedNodeInvocation {
+                    node_id,
+                    input: second.clone(),
+                    token: serde_json::json!({}),
+                },
+            ],
+            resolved_external_nodes: Vec::new(),
+        };
+
+        assert!(checkpoint.resolve_suspension(&flow, node_id, first.id, Vec::new()));
+        assert!(checkpoint.resolved_external_nodes.is_empty());
+        assert!(checkpoint.resolve_suspension(&flow, node_id, second.id, Vec::new()));
+        assert_eq!(checkpoint.resolved_external_nodes, vec![node_id]);
+        assert!(!checkpoint.resolve_suspension(&flow, node_id, second.id, Vec::new()));
+        let old_checkpoint: FlowExecutionCheckpoint = serde_json::from_value(serde_json::json!({
+            "next_step": 1,
+            "pending_messages": [],
+            "suspended": [],
+        }))
+        .unwrap();
+        assert!(old_checkpoint.resolved_external_nodes.is_empty());
     }
 
     /// FUNC-004: the cancellation primitive must wake a driver already awaiting

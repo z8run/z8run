@@ -18,7 +18,13 @@ export type NodeCategory =
   | "security"
   | "plugin";
 
-export type NodeStatus = "idle" | "running" | "success" | "error" | "disabled";
+export type NodeStatus =
+  | "idle"
+  | "running"
+  | "waiting_external"
+  | "success"
+  | "error"
+  | "disabled";
 
 export type FlowStatus =
   | "idle"

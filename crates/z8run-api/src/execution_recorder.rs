@@ -36,6 +36,9 @@ pub fn spawn(
                 }
                 received = events.recv() => match received {
                     Ok(EngineEvent::FlowStarted { flow_id, trace_id }) => {
+                        if in_flight.contains_key(&trace_id) {
+                            continue;
+                        }
                         match executions.record_start(flow_id, trace_id, owner_id).await {
                             Ok(execution_id) => {
                                 in_flight.insert(trace_id, execution_id);

@@ -140,6 +140,16 @@ pub(crate) fn event_to_json(event: &EngineEvent) -> serde_json::Value {
             "flow_id": flow_id.to_string(),
             "node_id": node_id.to_string(),
         }),
+        EngineEvent::NodeWaitingExternal { flow_id, node_id } => serde_json::json!({
+            "type": "node_waiting_external",
+            "flow_id": flow_id.to_string(),
+            "node_id": node_id.to_string(),
+        }),
+        EngineEvent::NodeExternalResolved { flow_id, node_id } => serde_json::json!({
+            "type": "node_external_resolved",
+            "flow_id": flow_id.to_string(),
+            "node_id": node_id.to_string(),
+        }),
         EngineEvent::NodeCompleted {
             flow_id,
             node_id,
@@ -485,5 +495,26 @@ async fn handle_socket(
         }
     } else {
         let _ = state.presence.leave_all(conn_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::event_to_json;
+    use z8run_core::engine::EngineEvent;
+
+    #[test]
+    fn external_wait_events_are_serialized_for_the_editor() {
+        let flow_id = uuid::Uuid::now_v7();
+        let node_id = uuid::Uuid::now_v7();
+        let waiting = event_to_json(&EngineEvent::NodeWaitingExternal { flow_id, node_id });
+        assert_eq!(waiting["type"], "node_waiting_external");
+        assert_eq!(waiting["flow_id"], flow_id.to_string());
+        assert_eq!(waiting["node_id"], node_id.to_string());
+
+        let resumed = event_to_json(&EngineEvent::NodeExternalResolved { flow_id, node_id });
+        assert_eq!(resumed["type"], "node_external_resolved");
+        assert_eq!(resumed["flow_id"], flow_id.to_string());
+        assert_eq!(resumed["node_id"], node_id.to_string());
     }
 }

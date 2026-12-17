@@ -129,6 +129,24 @@ describe("Duckle config form", () => {
   });
 });
 
+describe("Flyte 2 config form", () => {
+  it("shows pinned-task fields and requires a workspace-vault bearer token", () => {
+    const markup = renderConfigPanel("flyte2");
+
+    expect(markup).toContain("Server Url");
+    expect(markup).toContain("Task Name");
+    expect(markup).toContain("Task Version");
+    expect(markup).toContain("Inputs");
+    expect(markup).toContain(
+      "Wait for the Flyte run and resume downstream nodes",
+    );
+    expect(markup).toContain(
+      'aria-label="Flyte 2 bearer token: select from vault"',
+    );
+    expect(markup).not.toContain("Manual");
+  });
+});
+
 describe("replay-protected webhook auth form", () => {
   it("offers HMAC-SHA256 replay protection and explains its signed headers", () => {
     const markup = renderConfigPanel("webhook-trigger", {

@@ -10,6 +10,7 @@ pub mod error;
 pub(crate) mod event_fanout;
 pub mod execution_recorder;
 pub mod flow_jobs;
+pub mod flyte2;
 pub mod hook_limits;
 pub mod integrations;
 pub mod oidc;
