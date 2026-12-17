@@ -15,6 +15,7 @@ pub mod integrations;
 pub mod oidc;
 pub(crate) mod presence;
 pub mod rate_limit;
+pub mod resonate;
 pub mod routes;
 pub mod state;
 pub mod ui;

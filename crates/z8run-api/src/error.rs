@@ -79,7 +79,8 @@ impl From<z8run_storage::StorageError> for ApiError {
             z8run_storage::StorageError::FlowNotFound(_)
             | z8run_storage::StorageError::UserNotFound(_)
             | z8run_storage::StorageError::IntegrationBindingNotFound(_)
-            | z8run_storage::StorageError::IntegrationKeyNotFound(_) => {
+            | z8run_storage::StorageError::IntegrationKeyNotFound(_)
+            | z8run_storage::StorageError::ResonatePromiseNotFound(_) => {
                 Self::not_found(e.to_string())
             }
             z8run_storage::StorageError::Conflict(_) => Self::conflict(e.to_string()),

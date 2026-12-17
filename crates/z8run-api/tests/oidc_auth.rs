@@ -88,6 +88,7 @@ async fn app_state(pool: &sqlx::SqlitePool) -> Arc<AppState> {
         },
     ));
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
+    state.register_resonate_node().await;
     state
 }
 

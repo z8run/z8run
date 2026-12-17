@@ -11,9 +11,9 @@ use crate::repository::{
     GroupMembershipChange, HookRoute, IntegrationIngressContext, IntegrationKeyState,
     IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState, IntegrationRunStatus,
     InviteAcceptOutcome, InvitePreview, MembershipSource, NewFlowJob, NewInvite, NewOpenApiSpec,
-    OpenApiSpecSummary, UserRecord, UserRepository, Workspace, WorkspaceGroupMapping,
-    WorkspaceHookMatch, WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRepository,
-    WorkspaceRole,
+    OpenApiSpecSummary, ResonatePromiseBinding, UserRecord, UserRepository, Workspace,
+    WorkspaceGroupMapping, WorkspaceHookMatch, WorkspaceInvite, WorkspaceMember,
+    WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
 };
 use crate::{conflict_or_db, oidc_username, StorageError};
 
@@ -1402,6 +1402,175 @@ impl FlowRepository for PgStorage {
         tx.commit().await?;
         Ok(true)
     }
+    async fn bind_resonate_promise(
+        &self,
+        binding: ResonatePromiseBinding,
+    ) -> Result<bool, StorageError> {
+        let inserted = sqlx::query(
+            "INSERT INTO resonate_promises (workspace_id, promise_id, server_url, vault_key, flow_id, parent_promise_id, function_name, target_group, request_hash, settlement_state, settlement_hash) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (workspace_id, promise_id) DO NOTHING",
+        )
+        .bind(binding.workspace_id.to_string())
+        .bind(&binding.promise_id)
+        .bind(&binding.server_url)
+        .bind(&binding.vault_key)
+        .bind(binding.flow_id.to_string())
+        .bind(&binding.parent_promise_id)
+        .bind(&binding.function)
+        .bind(&binding.group)
+        .bind(&binding.request_hash)
+        .bind(&binding.settlement_state)
+        .bind(&binding.settlement_hash)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1;
+        if inserted {
+            return Ok(true);
+        }
+        let existing = self
+            .get_resonate_promise_in_workspace(binding.workspace_id, &binding.promise_id)
+            .await?
+            .ok_or_else(|| StorageError::ResonatePromiseNotFound(binding.promise_id.clone()))?;
+        if existing.server_url == binding.server_url
+            && existing.vault_key == binding.vault_key
+            && existing.flow_id == binding.flow_id
+            && existing.parent_promise_id == binding.parent_promise_id
+            && existing.function == binding.function
+            && existing.group == binding.group
+            && existing.request_hash == binding.request_hash
+        {
+            Ok(false)
+        } else {
+            Err(StorageError::Conflict(
+                "Resonate promise is bound to different execution data".into(),
+            ))
+        }
+    }
+
+    async fn get_resonate_promise_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        promise_id: &str,
+    ) -> Result<Option<ResonatePromiseBinding>, StorageError> {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT workspace_id, promise_id, server_url, vault_key, flow_id, parent_promise_id, function_name, target_group, request_hash, settlement_state, settlement_hash FROM resonate_promises WHERE workspace_id = $1 AND promise_id = $2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(promise_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(
+            |(
+                workspace,
+                promise,
+                server_url,
+                vault_key,
+                flow,
+                parent,
+                function,
+                group,
+                request_hash,
+                settlement_state,
+                settlement_hash,
+            )| {
+                Ok(ResonatePromiseBinding {
+                    workspace_id: parse_uuid(&workspace)?,
+                    promise_id: promise,
+                    server_url,
+                    vault_key,
+                    flow_id: parse_uuid(&flow)?,
+                    parent_promise_id: parent,
+                    function,
+                    group,
+                    request_hash,
+                    settlement_state,
+                    settlement_hash,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    async fn reserve_resonate_settlement(
+        &self,
+        workspace_id: Uuid,
+        promise_id: &str,
+        state: &str,
+        result_hash: &str,
+    ) -> Result<(), StorageError> {
+        if !matches!(state, "resolved" | "rejected") {
+            return Err(StorageError::Conflict(
+                "Invalid Resonate settlement state".into(),
+            ));
+        }
+        let changed = sqlx::query(
+            "UPDATE resonate_promises SET settlement_state = $1, settlement_hash = $2 WHERE workspace_id = $3 AND promise_id = $4 AND settlement_state IS NULL",
+        )
+        .bind(state)
+        .bind(result_hash)
+        .bind(workspace_id.to_string())
+        .bind(promise_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if changed == 1 {
+            return Ok(());
+        }
+        let existing = self
+            .get_resonate_promise_in_workspace(workspace_id, promise_id)
+            .await?
+            .ok_or_else(|| StorageError::ResonatePromiseNotFound(promise_id.to_string()))?;
+        if existing.settlement_state.as_deref() == Some(state)
+            && existing.settlement_hash.as_deref() == Some(result_hash)
+        {
+            Ok(())
+        } else {
+            Err(StorageError::Conflict(
+                "Resonate promise has a conflicting settlement".into(),
+            ))
+        }
+    }
+
+    async fn consume_resonate_callback_nonce(
+        &self,
+        workspace_id: Uuid,
+        nonce: &str,
+        expires_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM resonate_callback_nonces WHERE expires_at <= $1")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO resonate_callback_nonces (workspace_id, nonce, expires_at, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (workspace_id, nonce) DO NOTHING",
+        )
+        .bind(workspace_id.to_string())
+        .bind(nonce)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
     async fn integration_run_status_in_workspace(
         &self,
         workspace_id: Uuid,

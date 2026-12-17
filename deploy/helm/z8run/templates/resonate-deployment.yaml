@@ -1,0 +1,87 @@
+{{- if .Values.resonate.enabled }}
+{{- if not (and .Values.resonate.existingSecret .Values.resonate.publicKeySecret) }}
+{{- fail "resonate.enabled requires resonate.existingSecret and resonate.publicKeySecret" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ printf "%s-resonate" (include "z8run.fullname" . | trunc 54 | trimSuffix "-") }}
+  labels:
+    helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+    app.kubernetes.io/name: {{ include "z8run.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: "0.9.8"
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/component: resonate
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "z8run.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: resonate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "z8run.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: resonate
+    spec:
+      automountServiceAccountToken: false
+      serviceAccountName: {{ include "z8run.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: resonate
+          image: resonatehqio/resonate:v0.9.8
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8001
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: RESONATE_STORAGE__POSTGRES__URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.resonate.existingSecret | quote }}
+                  key: RESONATE_STORAGE__POSTGRES__URL
+            - name: RESONATE_AUTH__PUBLICKEY
+              value: /etc/resonate/auth/public.pem
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: public-key
+              mountPath: /etc/resonate/auth
+              readOnly: true
+      volumes:
+        - name: public-key
+          secret:
+            secretName: {{ .Values.resonate.publicKeySecret | quote }}
+            defaultMode: 0444
+            items:
+              - key: public.pem
+                path: public.pem
+{{- end }}

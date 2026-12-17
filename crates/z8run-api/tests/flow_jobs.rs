@@ -44,6 +44,7 @@ async fn test_app() -> (Router, sqlx::SqlitePool) {
         },
     ));
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
+    state.register_resonate_node().await;
     (build_router(state), pool)
 }
 

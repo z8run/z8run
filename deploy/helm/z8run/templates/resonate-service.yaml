@@ -1,0 +1,28 @@
+{{- if .Values.resonate.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-resonate" (include "z8run.fullname" . | trunc 54 | trimSuffix "-") }}
+  labels:
+    helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+    app.kubernetes.io/name: {{ include "z8run.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: "0.9.8"
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/component: resonate
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 8001
+      targetPort: http
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: {{ include "z8run.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: resonate
+{{- end }}

@@ -1966,6 +1966,151 @@ async fn apply_sqlite_v16(pool: &sqlx::SqlitePool) -> Result<(), StorageError> {
     outcome
 }
 
+/// PostgreSQL V17: durable Resonate promise bindings and callback replay protection.
+pub const PG_MIGRATION_V17: &str = r#"
+CREATE TABLE resonate_promises (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    promise_id TEXT NOT NULL,
+    server_url TEXT NOT NULL,
+    vault_key TEXT NOT NULL,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    parent_promise_id TEXT,
+    function_name TEXT,
+    target_group TEXT,
+    request_hash TEXT,
+    settlement_state TEXT CHECK (settlement_state IN ('resolved', 'rejected')),
+    settlement_hash TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (workspace_id, promise_id),
+    FOREIGN KEY (workspace_id, parent_promise_id)
+        REFERENCES resonate_promises(workspace_id, promise_id) ON DELETE CASCADE,
+    CHECK (
+        (parent_promise_id IS NULL AND function_name IS NOT NULL AND target_group IS NOT NULL AND request_hash IS NOT NULL)
+        OR (parent_promise_id IS NOT NULL AND function_name IS NULL AND target_group IS NULL AND request_hash IS NULL)
+    ),
+    CHECK ((settlement_state IS NULL AND settlement_hash IS NULL) OR (settlement_state IS NOT NULL AND settlement_hash IS NOT NULL))
+);
+
+CREATE INDEX idx_resonate_promises_parent ON resonate_promises(workspace_id, parent_promise_id);
+
+CREATE TABLE resonate_callback_nonces (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    nonce TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (workspace_id, nonce)
+);
+
+CREATE INDEX idx_resonate_callback_nonces_expiry ON resonate_callback_nonces(expires_at);
+"#;
+
+/// SQLite V17: durable Resonate promise bindings and callback replay protection.
+pub const SQLITE_MIGRATION_V17: &str = r#"
+CREATE TABLE resonate_promises (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    promise_id TEXT NOT NULL,
+    server_url TEXT NOT NULL,
+    vault_key TEXT NOT NULL,
+    flow_id TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+    parent_promise_id TEXT,
+    function_name TEXT,
+    target_group TEXT,
+    request_hash TEXT,
+    settlement_state TEXT CHECK (settlement_state IN ('resolved', 'rejected')),
+    settlement_hash TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (workspace_id, promise_id),
+    FOREIGN KEY (workspace_id, parent_promise_id)
+        REFERENCES resonate_promises(workspace_id, promise_id) ON DELETE CASCADE,
+    CHECK (
+        (parent_promise_id IS NULL AND function_name IS NOT NULL AND target_group IS NOT NULL AND request_hash IS NOT NULL)
+        OR (parent_promise_id IS NOT NULL AND function_name IS NULL AND target_group IS NULL AND request_hash IS NULL)
+    ),
+    CHECK ((settlement_state IS NULL AND settlement_hash IS NULL) OR (settlement_state IS NOT NULL AND settlement_hash IS NOT NULL))
+);
+
+CREATE INDEX idx_resonate_promises_parent ON resonate_promises(workspace_id, parent_promise_id);
+
+CREATE TABLE resonate_callback_nonces (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    nonce TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, nonce)
+);
+
+CREATE INDEX idx_resonate_callback_nonces_expiry ON resonate_callback_nonces(expires_at);
+"#;
+
+const PG_V17_LOCK: i64 = 0x7a38_7275_6e11;
+
+async fn apply_pg_v17(pool: &sqlx::PgPool) -> Result<(), StorageError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(PG_V17_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let applied: Option<(i32,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 17")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if applied.is_some() {
+        tx.rollback().await?;
+        return Ok(());
+    }
+    for stmt in &split_statements(PG_MIGRATION_V17) {
+        sqlx::query(migration_statement(stmt))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| StorageError::Migration(format!("V17 failed: {error}")))?;
+    }
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (17, NOW())")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn apply_sqlite_v17(pool: &sqlx::SqlitePool) -> Result<(), StorageError> {
+    let mut conn = pool.acquire().await?;
+    let applied: Option<(i64,)> =
+        sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 17")
+            .fetch_optional(&mut *conn)
+            .await?;
+    if applied.is_some() {
+        return Ok(());
+    }
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let outcome: Result<(), StorageError> = async {
+        let applied: Option<(i64,)> =
+            sqlx::query_as("SELECT version FROM schema_migrations WHERE version = 17")
+                .fetch_optional(&mut *conn)
+                .await?;
+        if applied.is_some() {
+            sqlx::query("ROLLBACK").execute(&mut *conn).await?;
+            return Ok(());
+        }
+        for stmt in &split_statements(SQLITE_MIGRATION_V17) {
+            sqlx::query(migration_statement(stmt))
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| StorageError::Migration(format!("V17 failed: {error}")))?;
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (17, ?1)")
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("COMMIT").execute(&mut *conn).await?;
+        Ok(())
+    }
+    .await;
+    if outcome.is_err() && sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+        conn.close_on_drop();
+    }
+    outcome
+}
+
 /// Advisory lock serializing PostgreSQL V15 migration application.
 const PG_V15_LOCK: i64 = 0x7a38_7275_6e3f;
 
@@ -2293,6 +2438,7 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), StorageError> 
     apply_pg_v14(pool).await?;
     apply_pg_v15(pool).await?;
     apply_pg_v16(pool).await?;
+    apply_pg_v17(pool).await?;
 
     Ok(())
 }
@@ -2455,6 +2601,7 @@ pub async fn run_sqlite_migrations(pool: &sqlx::SqlitePool) -> Result<(), Storag
     apply_sqlite_v14(pool).await?;
     apply_sqlite_v15(pool).await?;
     apply_sqlite_v16(pool).await?;
+    apply_sqlite_v17(pool).await?;
 
     Ok(())
 }
@@ -2476,7 +2623,7 @@ mod integration_schema_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
 
         for table in [
             "integration_accounts",
@@ -2490,6 +2637,8 @@ mod integration_schema_tests {
             "flow_schedules",
             "hook_slots",
             "workspace_presence",
+            "resonate_promises",
+            "resonate_callback_nonces",
         ] {
             let exists: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",

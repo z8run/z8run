@@ -31,6 +31,7 @@ pub mod mcp;
 pub mod mqtt;
 pub mod openapi;
 pub mod prompt_template;
+pub mod resonate;
 pub mod sanitize;
 pub mod structured_output;
 pub mod stt;

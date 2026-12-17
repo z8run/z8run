@@ -261,13 +261,17 @@ function SmartConfigField({
   ]);
 
   const ariaLabel =
-    nodeType !== "mcp"
-      ? undefined
-      : fieldKey === "serverUrl"
+    nodeType === "mcp"
+      ? fieldKey === "serverUrl"
         ? "MCP server URL"
         : fieldKey === "bearerToken"
           ? "MCP bearer token"
-          : "MCP timeout in milliseconds";
+          : "MCP timeout in milliseconds"
+      : nodeType === "resonate"
+        ? `Resonate ${humanizeKey(fieldKey).toLowerCase()}`
+        : nodeType === "webhook-trigger"
+          ? `Webhook ${humanizeKey(fieldKey).toLowerCase()}`
+          : undefined;
 
   if (
     !COMPLEX_FIELDS.has(fieldKey) &&
@@ -2085,6 +2089,7 @@ function SmartConfigField({
         <option value="bearer">Bearer Token</option>
         <option value="basic">Basic Auth</option>
         <option value="hmac">HMAC Signature</option>
+        <option value="hmac-sha256-replay">HMAC-SHA256 with replay protection</option>
       </select>
     );
   }
@@ -2101,6 +2106,7 @@ function SmartConfigField({
       bearer: "Bearer token (e.g. sk-abc123...)",
       basic: "username:password",
       hmac: "HMAC secret key",
+      "hmac-sha256-replay": "HMAC-SHA256 secret key",
     };
     return (
       <VaultCredentialField
@@ -2108,6 +2114,7 @@ function SmartConfigField({
         onChange={(v) => onChange(v)}
         placeholder={placeholders[authType] ?? "Auth token"}
         suggestedKeyName={`webhook-${authType}-token`}
+        ariaLabel={`Webhook ${humanizeKey(fieldKey).toLowerCase()}`}
       />
     );
   }
@@ -2679,6 +2686,14 @@ export function ConfigPanel() {
             </div>
             <div className="space-y-2.5">
               {Object.entries(config).map(([key, value]) => {
+                if (nodeType === "resonate") {
+                  const resolve = config.action === "resolve";
+                  const hiddenFields = resolve
+                    ? ["function", "group", "args"]
+                    : ["promiseId", "value", "resolution"];
+                  if (hiddenFields.includes(key)) return null;
+                }
+
                 if (nodeType === "mcp" && key === "arguments") return null;
                 if (
                   nodeType === "openapi" &&
@@ -2816,6 +2831,17 @@ export function ConfigPanel() {
                         transition-colors"
                       />
                     )}
+                    {nodeType === "webhook-trigger" &&
+                      key === "authType" &&
+                      value === "hmac-sha256-replay" && (
+                        <div className="mt-1.5 text-[9px] leading-relaxed text-slate-500">
+                          Send <span className="font-mono text-slate-400">X-Z8-Timestamp</span>,{" "}
+                          <span className="font-mono text-slate-400">X-Z8-Nonce</span>, and{" "}
+                          <span className="font-mono text-slate-400">X-Z8-Signature</span>. Sign{" "}
+                          <span className="font-mono text-slate-400">timestamp + newline + nonce + newline + raw body</span>{" "}
+                          with HMAC-SHA256. Timestamps are valid within ±5 minutes.
+                        </div>
+                      )}
                   </div>
                 );
               })}

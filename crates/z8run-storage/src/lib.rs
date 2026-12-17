@@ -40,6 +40,8 @@ pub enum StorageError {
 
     #[error("Integration key not found: {0}")]
     IntegrationKeyNotFound(uuid::Uuid),
+    #[error("Resonate promise not found: {0}")]
+    ResonatePromiseNotFound(String),
 }
 
 /// Username given to an OIDC-only user: `oidc-` + lowercase SHA-256 hex of

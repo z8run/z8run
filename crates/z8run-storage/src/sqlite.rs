@@ -11,9 +11,9 @@ use crate::repository::{
     GroupMembershipChange, HookRoute, IntegrationIngressContext, IntegrationKeyState,
     IntegrationReceiptOutcome, IntegrationRunClaim, IntegrationRunState, IntegrationRunStatus,
     InviteAcceptOutcome, InvitePreview, MembershipSource, NewFlowJob, NewInvite, NewOpenApiSpec,
-    OpenApiSpecSummary, UserRecord, UserRepository, Workspace, WorkspaceGroupMapping,
-    WorkspaceHookMatch, WorkspaceInvite, WorkspaceMember, WorkspaceMembership, WorkspaceRepository,
-    WorkspaceRole,
+    OpenApiSpecSummary, ResonatePromiseBinding, UserRecord, UserRepository, Workspace,
+    WorkspaceGroupMapping, WorkspaceHookMatch, WorkspaceInvite, WorkspaceMember,
+    WorkspaceMembership, WorkspaceRepository, WorkspaceRole,
 };
 use crate::{conflict_or_db, oidc_username, StorageError};
 
@@ -1423,6 +1423,183 @@ impl FlowRepository for SqliteStorage {
         tx.commit().await?;
         Ok(true)
     }
+    async fn bind_resonate_promise(
+        &self,
+        binding: ResonatePromiseBinding,
+    ) -> Result<bool, StorageError> {
+        let inserted = sqlx::query(
+            "INSERT INTO resonate_promises (workspace_id, promise_id, server_url, vault_key, flow_id, parent_promise_id, function_name, target_group, request_hash, settlement_state, settlement_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT (workspace_id, promise_id) DO NOTHING",
+        )
+        .bind(binding.workspace_id.to_string())
+        .bind(&binding.promise_id)
+        .bind(&binding.server_url)
+        .bind(&binding.vault_key)
+        .bind(binding.flow_id.to_string())
+        .bind(&binding.parent_promise_id)
+        .bind(&binding.function)
+        .bind(&binding.group)
+        .bind(&binding.request_hash)
+        .bind(&binding.settlement_state)
+        .bind(&binding.settlement_hash)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            == 1;
+        if inserted {
+            return Ok(true);
+        }
+        let existing = self
+            .get_resonate_promise_in_workspace(binding.workspace_id, &binding.promise_id)
+            .await?
+            .ok_or_else(|| StorageError::ResonatePromiseNotFound(binding.promise_id.clone()))?;
+        if existing.server_url == binding.server_url
+            && existing.vault_key == binding.vault_key
+            && existing.flow_id == binding.flow_id
+            && existing.parent_promise_id == binding.parent_promise_id
+            && existing.function == binding.function
+            && existing.group == binding.group
+            && existing.request_hash == binding.request_hash
+        {
+            Ok(false)
+        } else {
+            Err(StorageError::Conflict(
+                "Resonate promise is bound to different execution data".into(),
+            ))
+        }
+    }
+
+    async fn get_resonate_promise_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        promise_id: &str,
+    ) -> Result<Option<ResonatePromiseBinding>, StorageError> {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT workspace_id, promise_id, server_url, vault_key, flow_id, parent_promise_id, function_name, target_group, request_hash, settlement_state, settlement_hash FROM resonate_promises WHERE workspace_id = ?1 AND promise_id = ?2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(promise_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(
+            |(
+                workspace,
+                promise,
+                server_url,
+                vault_key,
+                flow,
+                parent,
+                function,
+                group,
+                request_hash,
+                settlement_state,
+                settlement_hash,
+            )| {
+                Ok(ResonatePromiseBinding {
+                    workspace_id: parse_uuid(&workspace)?,
+                    promise_id: promise,
+                    server_url,
+                    vault_key,
+                    flow_id: parse_uuid(&flow)?,
+                    parent_promise_id: parent,
+                    function,
+                    group,
+                    request_hash,
+                    settlement_state,
+                    settlement_hash,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    async fn reserve_resonate_settlement(
+        &self,
+        workspace_id: Uuid,
+        promise_id: &str,
+        state: &str,
+        result_hash: &str,
+    ) -> Result<(), StorageError> {
+        if !matches!(state, "resolved" | "rejected") {
+            return Err(StorageError::Conflict(
+                "Invalid Resonate settlement state".into(),
+            ));
+        }
+        let changed = sqlx::query(
+            "UPDATE resonate_promises SET settlement_state = ?1, settlement_hash = ?2 WHERE workspace_id = ?3 AND promise_id = ?4 AND settlement_state IS NULL",
+        )
+        .bind(state)
+        .bind(result_hash)
+        .bind(workspace_id.to_string())
+        .bind(promise_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if changed == 1 {
+            return Ok(());
+        }
+        let existing = self
+            .get_resonate_promise_in_workspace(workspace_id, promise_id)
+            .await?
+            .ok_or_else(|| StorageError::ResonatePromiseNotFound(promise_id.to_string()))?;
+        if existing.settlement_state.as_deref() == Some(state)
+            && existing.settlement_hash.as_deref() == Some(result_hash)
+        {
+            Ok(())
+        } else {
+            Err(StorageError::Conflict(
+                "Resonate promise has a conflicting settlement".into(),
+            ))
+        }
+    }
+
+    async fn consume_resonate_callback_nonce(
+        &self,
+        workspace_id: Uuid,
+        nonce: &str,
+        expires_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let outcome: Result<bool, StorageError> = async {
+            sqlx::query("DELETE FROM resonate_callback_nonces WHERE expires_at <= ?1")
+                .bind(fmt_time(now))
+                .execute(&mut *conn)
+                .await?;
+            let inserted = sqlx::query(
+                "INSERT INTO resonate_callback_nonces (workspace_id, nonce, expires_at, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (workspace_id, nonce) DO NOTHING",
+            )
+            .bind(workspace_id.to_string())
+            .bind(nonce)
+            .bind(fmt_time(expires_at))
+            .bind(fmt_time(now))
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+                == 1;
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            Ok(inserted)
+        }
+        .await;
+        if outcome.is_err() && sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+            conn.close_on_drop();
+        }
+        outcome
+    }
+
     async fn integration_run_status_in_workspace(
         &self,
         workspace_id: Uuid,
@@ -5191,5 +5368,78 @@ mod tests {
             })
             .await
             .is_ok());
+    }
+    #[tokio::test]
+    async fn resonate_bindings_are_workspace_scoped_and_settlement_is_idempotent() {
+        let storage = memory_storage().await;
+        let (owner, flow_id) = user_with_flow(&storage, "resonate-owner").await;
+        let workspace_id = personal_workspace_id(owner);
+        let other_flow = user_with_flow(&storage, "resonate-other").await;
+        let other_workspace = personal_workspace_id(other_flow.0);
+        let promise_id = format!("z8/{workspace_id}/{flow_id}/trace/node");
+        let binding = ResonatePromiseBinding {
+            workspace_id,
+            promise_id: promise_id.clone(),
+            server_url: "http://resonate.example/".into(),
+            vault_key: "resonate-token".into(),
+            flow_id,
+            parent_promise_id: None,
+            function: Some("approval".into()),
+            group: Some("workers".into()),
+            request_hash: Some("a".repeat(64)),
+            settlement_state: None,
+            settlement_hash: None,
+        };
+
+        assert!(storage
+            .bind_resonate_promise(binding.clone())
+            .await
+            .unwrap());
+        assert!(!storage
+            .bind_resonate_promise(binding.clone())
+            .await
+            .unwrap());
+        let mut changed = binding.clone();
+        changed.request_hash = Some("b".repeat(64));
+        assert!(storage.bind_resonate_promise(changed).await.is_err());
+        assert!(storage
+            .get_resonate_promise_in_workspace(other_workspace, &promise_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        storage
+            .reserve_resonate_settlement(workspace_id, &promise_id, "resolved", "result-hash")
+            .await
+            .unwrap();
+        storage
+            .reserve_resonate_settlement(workspace_id, &promise_id, "resolved", "result-hash")
+            .await
+            .unwrap();
+        assert!(storage
+            .reserve_resonate_settlement(workspace_id, &promise_id, "rejected", "other-hash")
+            .await
+            .is_err());
+
+        let now = chrono::Utc::now();
+        let expires_at = now + chrono::Duration::seconds(300);
+        assert!(storage
+            .consume_resonate_callback_nonce(workspace_id, "nonce-1234567890ab", expires_at, now)
+            .await
+            .unwrap());
+        assert!(!storage
+            .consume_resonate_callback_nonce(workspace_id, "nonce-1234567890ab", expires_at, now)
+            .await
+            .unwrap());
+        let later = expires_at + chrono::Duration::seconds(1);
+        assert!(storage
+            .consume_resonate_callback_nonce(
+                workspace_id,
+                "nonce-1234567890ab",
+                later + chrono::Duration::seconds(300),
+                later
+            )
+            .await
+            .unwrap());
     }
 }

@@ -236,6 +236,31 @@ export const NODE_DEFINITIONS: NodeDefinition[] = [
     },
   },
   {
+    type: "resonate",
+    label: "Resonate",
+    category: "process",
+    icon: "Plug",
+    description: "Create and resolve Resonate promises",
+    inputs: [{ id: "input", name: "Input", type: "any" }],
+    outputs: [
+      { id: "output", name: "Output", type: "any" },
+      { id: "error", name: "Error", type: "any" },
+    ],
+    defaultConfig: {
+      action: "invoke",
+      serverUrl: "",
+      bearerToken: "",
+      function: "",
+      group: "default",
+      args: {},
+      promiseId: "",
+      value: {},
+      resolution: "resolved",
+      timeoutMs: 30_000,
+    },
+  },
+
+  {
     type: "filter",
     label: "Filter",
     category: "process",

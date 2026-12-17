@@ -24,6 +24,8 @@ pub struct AppState {
     pub executions: Arc<dyn ExecutionRepository>,
     /// Credential vault for storing encrypted secrets.
     pub vault: Arc<dyn CredentialVault>,
+    /// Workspace-scoped Resonate HTTP and promise-binding gateway.
+    pub(crate) resonate_gateway: Arc<crate::resonate::ApiResonateGateway>,
     /// Secret for signing JWT tokens.
     pub jwt_secret: String,
     /// Server port.
@@ -66,6 +68,10 @@ impl AppState {
             port,
             cluster,
         } = config;
+        let resonate_gateway = Arc::new(crate::resonate::ApiResonateGateway::new(
+            Arc::clone(&storage),
+            Arc::clone(&vault),
+        ));
         let responders: WebhookResponders = Arc::new(RwLock::new(HashMap::new()));
         http_out::init_webhook_responders(Arc::clone(&responders));
 
@@ -101,6 +107,7 @@ impl AppState {
             user_storage,
             executions,
             vault,
+            resonate_gateway,
             jwt_secret,
             port,
             oidc: None,
@@ -112,6 +119,17 @@ impl AppState {
             connectors: std::sync::RwLock::new(Vec::new()),
             plugin_nodes: std::sync::RwLock::new(Vec::new()),
         }
+    }
+
+    /// Registers the stateful Resonate executor after built-in nodes.
+    pub async fn register_resonate_node(&self) {
+        let gateway: Arc<dyn z8run_core::resonate::ResonateGateway> =
+            Arc::clone(&self.resonate_gateway) as Arc<dyn z8run_core::resonate::ResonateGateway>;
+        self.engine
+            .register_node_type(Arc::new(
+                z8run_core::nodes::resonate::ResonateNodeFactory::new(gateway),
+            ))
+            .await;
     }
 
     /// Enables the configured OIDC provider.

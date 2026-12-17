@@ -150,6 +150,7 @@ async fn group_mapping_grants_and_revokes_access() {
         },
     ));
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
+    state.register_resonate_node().await;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());

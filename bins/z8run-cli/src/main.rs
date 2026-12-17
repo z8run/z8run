@@ -513,6 +513,7 @@ async fn cmd_serve(
 
     // Register built-in node executors
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
+    state.register_resonate_node().await;
     tracing::info!("Built-in nodes registered");
 
     // Hand the scanned plugins to the engine.
@@ -609,7 +610,8 @@ async fn cmd_plugin(action: PluginAction, data_dir: &str) -> anyhow::Result<()> 
             // Built-in node names can't be taken by a plugin.
             let engine = z8run_core::FlowEngine::new();
             z8run_core::nodes::register_builtin_nodes(&engine).await;
-            let reserved = engine.registered_node_types().await;
+            let mut reserved = engine.registered_node_types().await;
+            reserved.push("resonate".to_string());
             match registry
                 .install_local(source_path, &reserved, approve)
                 .await

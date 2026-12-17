@@ -319,6 +319,18 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
                         node["id"].as_str().unwrap_or("?")
                     ))
                 })?;
+            if node_type == "webhook-trigger"
+                && data["config"]["authType"].as_str() == Some("hmac-sha256-replay")
+            {
+                let token = data["config"]["authToken"].as_str().unwrap_or("");
+                if token.strip_prefix("vault:").is_none_or(|key| {
+                    key.is_empty() || key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX)
+                }) {
+                    return Err(ApiError::bad_request(
+                        "Replay-protected webhook authToken must be a non-reserved workspace vault reference",
+                    ));
+                }
+            }
             if node_type == "mcp" {
                 if let Some(token) = data
                     .get("config")
@@ -356,6 +368,47 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
                     }
                 }
             }
+            if node_type == "resonate" {
+                let config = data.get("config").unwrap_or(&serde_json::Value::Null);
+                let action = config
+                    .get("action")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("invoke");
+                if !matches!(action, "invoke" | "resolve") {
+                    return Err(ApiError::bad_request(
+                        "Resonate action must be invoke or resolve",
+                    ));
+                }
+                let bearer = config
+                    .get("bearerToken")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if !bearer.is_empty()
+                    && bearer.strip_prefix("vault:").is_none_or(|key| {
+                        key.is_empty()
+                            || key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX)
+                    })
+                {
+                    return Err(ApiError::bad_request(
+                        "Resonate bearerToken must be a non-reserved workspace vault reference",
+                    ));
+                }
+                if action == "invoke" && bearer.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "Resonate invoke requires a workspace vault bearerToken reference",
+                    ));
+                }
+                if action == "resolve"
+                    && config
+                        .get("promiseId")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(str::is_empty)
+                {
+                    return Err(ApiError::bad_request(
+                        "Resonate resolve requires a configured promiseId",
+                    ));
+                }
+            }
         }
     }
 
@@ -380,6 +433,87 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
         }
     }
 
+    validate_resonate_callback_origins(payload)?;
+    Ok(())
+}
+
+fn validate_resonate_callback_origins(payload: &serde_json::Value) -> Result<(), ApiError> {
+    let Some(nodes) = payload
+        .get("canvas_nodes")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(());
+    };
+    let ids: HashMap<&str, &serde_json::Value> = nodes
+        .iter()
+        .filter_map(|node| Some((node.get("id")?.as_str()?, node)))
+        .collect();
+    let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
+    if let Some(edges) = payload
+        .get("canvas_edges")
+        .and_then(serde_json::Value::as_array)
+    {
+        for edge in edges {
+            if let (Some(source), Some(target)) = (edge["source"].as_str(), edge["target"].as_str())
+            {
+                incoming.entry(target).or_default().push(source);
+            }
+        }
+    }
+
+    for node in nodes {
+        let node_type = node["data"]
+            .get("type")
+            .or_else(|| node["data"].get("nodeType"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let config = &node["data"]["config"];
+        if node_type != "resonate" || config["action"].as_str().unwrap_or("invoke") != "resolve" {
+            continue;
+        }
+        let start = node["id"].as_str().unwrap_or("");
+        let mut ancestors = std::collections::HashSet::from([start]);
+        let mut queue = std::collections::VecDeque::from([start]);
+        while let Some(target) = queue.pop_front() {
+            if let Some(sources) = incoming.get(target) {
+                for source in sources {
+                    if ancestors.insert(*source) {
+                        queue.push_back(source);
+                    }
+                }
+            }
+        }
+        let roots: Vec<_> = ancestors
+            .iter()
+            .filter(|id| {
+                !incoming
+                    .get(**id)
+                    .is_some_and(|sources| sources.iter().any(|source| ancestors.contains(source)))
+            })
+            .collect();
+        if roots.is_empty() {
+            return Err(ApiError::bad_request(
+                "Resonate resolve requires an upstream replay-protected webhook trigger",
+            ));
+        }
+        for root in roots {
+            let Some(origin) = ids.get(*root) else {
+                return Err(ApiError::bad_request(
+                    "Resonate resolve callback path contains an unknown node",
+                ));
+            };
+            let origin_type = origin["data"]
+                .get("type")
+                .or_else(|| origin["data"].get("nodeType"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if origin_type != "webhook-trigger"
+                || origin["data"]["config"]["authType"].as_str() != Some("hmac-sha256-replay")
+            {
+                return Err(ApiError::bad_request("Every upstream root of a Resonate resolve path must be a replay-protected HMAC webhook trigger"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1160,8 +1294,51 @@ pub(crate) async fn canvas_to_flow(
                 .await?,
             );
         } else if let Some(config) = data.get("config") {
-            let resolved = resolve_vault_refs(config.clone(), workspace_id, vault).await?;
-            core_node = core_node.with_config(resolved);
+            if node_type_str == "resonate" {
+                let mut config = config.clone();
+                let object = config.as_object_mut().ok_or_else(|| {
+                    ApiError::bad_request("Resonate node config must be an object")
+                })?;
+                let action = object
+                    .get("action")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("invoke");
+                let token = object
+                    .get("bearerToken")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if !token.is_empty()
+                    && token.strip_prefix("vault:").is_none_or(|key| {
+                        key.is_empty()
+                            || key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX)
+                    })
+                {
+                    return Err(ApiError::bad_request(
+                        "Resonate bearerToken must be a non-reserved workspace vault reference",
+                    ));
+                }
+                if action == "invoke" && token.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "Resonate invoke requires a workspace vault bearerToken reference",
+                    ));
+                }
+                object.insert(
+                    "__z8_workspace".into(),
+                    serde_json::Value::String(workspace_id.to_string()),
+                );
+                object.insert(
+                    "__z8_flow".into(),
+                    serde_json::Value::String(stored.id.to_string()),
+                );
+                object.insert(
+                    "__z8_node".into(),
+                    serde_json::Value::String(core_node.id.to_string()),
+                );
+                core_node = core_node.with_config(config);
+            } else {
+                let resolved = resolve_vault_refs(config.clone(), workspace_id, vault).await?;
+                core_node = core_node.with_config(resolved);
+            }
         }
 
         id_map.insert(canvas_id, core_node.id);
@@ -1608,6 +1785,62 @@ fn trigger_node_config(flow: &Flow, node_id: &str) -> Option<serde_json::Value> 
         .map(|n| n["data"]["config"].clone())
 }
 
+fn has_resonate_resolve_downstream(flow: &Flow, trigger_id: &str) -> bool {
+    let Some(nodes) = flow
+        .metadata
+        .positions
+        .get("canvas_nodes")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let nodes: HashMap<&str, &serde_json::Value> = nodes
+        .iter()
+        .filter_map(|node| Some((node.get("id")?.as_str()?, node)))
+        .collect();
+    if !nodes.contains_key(trigger_id) {
+        return false;
+    }
+    let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
+    if let Some(edges) = flow
+        .metadata
+        .positions
+        .get("canvas_edges")
+        .and_then(serde_json::Value::as_array)
+    {
+        for edge in edges {
+            if let (Some(source), Some(target)) = (edge["source"].as_str(), edge["target"].as_str())
+            {
+                if nodes.contains_key(source) && nodes.contains_key(target) {
+                    outgoing.entry(source).or_default().push(target);
+                }
+            }
+        }
+    }
+
+    let mut visited = std::collections::HashSet::from([trigger_id]);
+    let mut queue = std::collections::VecDeque::from([trigger_id]);
+    while let Some(source) = queue.pop_front() {
+        if let Some(targets) = outgoing.get(source) {
+            for target in targets {
+                if visited.insert(*target) {
+                    queue.push_back(target);
+                }
+            }
+        }
+    }
+    visited.iter().any(|id| {
+        nodes.get(*id).is_some_and(|node| {
+            let node_type = node["data"]
+                .get("type")
+                .or_else(|| node["data"].get("nodeType"))
+                .and_then(serde_json::Value::as_str);
+            node_type == Some("resonate")
+                && node["data"]["config"]["action"].as_str() == Some("resolve")
+        })
+    })
+}
+
 /// Why a hook request failed its trigger's auth policy.
 #[derive(Debug, PartialEq, Eq)]
 enum HookAuthError {
@@ -1702,13 +1935,14 @@ async fn authorize_trigger(
     body: &str,
     workspace_id: Uuid,
     vault: &dyn CredentialVault,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Option<(String, chrono::DateTime<chrono::Utc>)>, (StatusCode, Json<serde_json::Value>)>
+{
     let reject = |status: StatusCode, msg: &str| (status, Json(serde_json::json!({"error": msg})));
 
     let auth_type = config["authType"].as_str().unwrap_or("none");
     match auth_type {
-        "none" => return Ok(()),
-        "bearer" | "basic" | "hmac" => {}
+        "none" => return Ok(None),
+        "bearer" | "basic" | "hmac" | "hmac-sha256-replay" => {}
         other => {
             // Fail closed: an auth type we don't understand must not let requests through.
             warn!(
@@ -1723,6 +1957,16 @@ async fn authorize_trigger(
     }
 
     let raw_token = config["authToken"].as_str().unwrap_or("");
+    if auth_type == "hmac-sha256-replay"
+        && raw_token.strip_prefix("vault:").is_none_or(|key| {
+            key.is_empty() || key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX)
+        })
+    {
+        return Err(reject(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Replay-protected webhook secret is not configured in the workspace vault",
+        ));
+    }
     let expected = match raw_token.strip_prefix("vault:") {
         Some(key) => vault
             .retrieve_in_workspace(workspace_id, key)
@@ -1737,10 +1981,45 @@ async fn authorize_trigger(
         None => raw_token.to_string(),
     };
 
-    verify_hook_auth(auth_type, &expected, headers, body).map_err(|e| match e {
-        HookAuthError::Unauthorized(msg) => reject(StatusCode::UNAUTHORIZED, msg),
-        HookAuthError::Misconfigured(msg) => reject(StatusCode::INTERNAL_SERVER_ERROR, msg),
-    })
+    if auth_type == "hmac-sha256-replay" {
+        let timestamp = headers
+            .get("x-z8-timestamp")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let nonce = headers
+            .get("x-z8-nonce")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let signature = headers
+            .get("x-z8-signature")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        return crate::resonate::verify_replay_hmac(
+            &expected,
+            timestamp,
+            nonce,
+            signature,
+            body.as_bytes(),
+            chrono::Utc::now(),
+        )
+        .map(|expires_at| Some((nonce.to_string(), expires_at)))
+        .map_err(|error| match error {
+            crate::resonate::ReplayAuthError::Unauthorized => reject(
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized: invalid or expired signature",
+            ),
+            crate::resonate::ReplayAuthError::Misconfigured => reject(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Invalid HMAC key configuration",
+            ),
+        });
+    }
+    verify_hook_auth(auth_type, &expected, headers, body)
+        .map(|()| None)
+        .map_err(|e| match e {
+            HookAuthError::Unauthorized(msg) => reject(StatusCode::UNAUTHORIZED, msg),
+            HookAuthError::Misconfigured(msg) => reject(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        })
 }
 
 /// Restricts `flow` to `trigger` and everything reachable downstream of it.
@@ -1881,7 +2160,7 @@ async fn hook_handler(
             Json(serde_json::json!({"error": "Deployed trigger not found"})),
         );
     };
-    if let Err(rejection) = authorize_trigger(
+    let replay_nonce = match authorize_trigger(
         &trigger_config,
         &headers,
         &body,
@@ -1890,8 +2169,108 @@ async fn hook_handler(
     )
     .await
     {
-        info!(flow_id = %flow_id, node_id = %hook.node_id, "Hook rejected by trigger auth policy");
-        return rejection;
+        Ok(nonce) => nonce,
+        Err(rejection) => {
+            info!(flow_id = %flow_id, node_id = %hook.node_id, "Hook rejected by trigger auth policy");
+            return rejection;
+        }
+    };
+
+    if let Some((nonce, expires_at)) = replay_nonce {
+        match state
+            .storage
+            .consume_resonate_callback_nonce(workspace_id, &nonce, expires_at, chrono::Utc::now())
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({"error": "Unauthorized: replayed callback"})),
+                );
+            }
+            Err(error) => {
+                error!(%error, %flow_id, "Could not consume Resonate callback nonce");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({"error": "Callback replay protection unavailable"})),
+                );
+            }
+        }
+    }
+
+    if trigger_config["authType"].as_str() == Some("hmac-sha256-replay") {
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(action) = payload.get("action").and_then(serde_json::Value::as_str) {
+                let result = match action {
+                    "register" => {
+                        let parent = payload["parent_promise_id"].as_str().unwrap_or("");
+                        let child = payload["approval_promise_id"].as_str().unwrap_or("");
+                        if parent.is_empty() || child.is_empty() {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(
+                                    serde_json::json!({"error": "parent_promise_id and approval_promise_id are required"}),
+                                ),
+                            );
+                        }
+                        state
+                            .resonate_gateway
+                            .register_child_for_flow(workspace_id, flow_id, parent, child)
+                            .await
+                            .map(|()| serde_json::json!({"status": "registered"}))
+                    }
+                    "resolve" => {
+                        let promise_id = payload["approval_promise_id"].as_str().unwrap_or("");
+                        let state_name = payload["state"].as_str().unwrap_or("");
+                        if promise_id.is_empty() || !matches!(state_name, "resolved" | "rejected") {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(
+                                    serde_json::json!({"error": "approval_promise_id and a resolved/rejected state are required"}),
+                                ),
+                            );
+                        }
+                        if !has_resonate_resolve_downstream(&snapshot, &hook.node_id) {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(
+                                    serde_json::json!({"error": "No Resonate resolve branch is configured for this callback route"}),
+                                ),
+                            );
+                        }
+                        let value = payload
+                            .get("value")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        state
+                            .resonate_gateway
+                            .resolve_callback(workspace_id, flow_id, promise_id, state_name, value)
+                            .await
+                            .map(|state| serde_json::json!({"promiseId": promise_id, "state": state}))
+                    }
+                    _ => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(
+                                serde_json::json!({"error": "Unsupported Resonate callback action"}),
+                            ),
+                        );
+                    }
+                };
+                return match result {
+                    Ok(body) => (StatusCode::ACCEPTED, Json(body)),
+                    Err(message) if message.contains("unavailable") => (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({"error": message})),
+                    ),
+                    Err(message) => (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({"error": message})),
+                    ),
+                };
+            }
+        }
     }
 
     // Trigger authentication precedes capacity reservation so illegal requests
@@ -2375,6 +2754,58 @@ mod tests {
         assert!(validate_canvas(&flow("plaintext-secret")).is_err());
         assert!(validate_canvas(&flow("vault:mcp-token")).is_ok());
         assert!(validate_canvas(&flow("")).is_ok());
+    }
+
+    #[test]
+    fn resonate_resolve_requires_vault_backed_replay_protected_trigger() {
+        let flow = |auth_type: &str, token: &str| {
+            json!({
+                "canvas_nodes": [
+                    {
+                        "id": "callback",
+                        "data": {
+                            "type": "webhook-trigger",
+                            "config": {"authType": auth_type, "authToken": token}
+                        }
+                    },
+                    {
+                        "id": "resolve",
+                        "data": {
+                            "type": "resonate",
+                            "config": {"action": "resolve", "promiseId": "approval"}
+                        }
+                    }
+                ],
+                "canvas_edges": [{"source": "callback", "target": "resolve"}]
+            })
+        };
+
+        assert!(validate_canvas(&flow("hmac-sha256-replay", "vault:callback-secret")).is_ok());
+        assert!(validate_canvas(&flow("hmac", "vault:callback-secret")).is_err());
+        assert!(validate_canvas(&flow("hmac-sha256-replay", "plaintext-secret")).is_err());
+        assert!(validate_canvas(&flow("hmac-sha256-replay", "vault:")).is_err());
+        assert!(validate_canvas(&flow("hmac-sha256-replay", "vault:__integrations/key")).is_err());
+    }
+
+    #[test]
+    fn resonate_callback_requires_resolve_node_on_matched_trigger_branch() {
+        let mut flow = Flow::new("callback");
+        flow.metadata.positions.insert(
+            "canvas_nodes".into(),
+            json!([
+                {"id": "callback", "data": {"type": "webhook-trigger"}},
+                {"id": "resolve", "data": {"type": "resonate", "config": {"action": "resolve"}}},
+                {"id": "other", "data": {"type": "webhook-trigger"}}
+            ]),
+        );
+        flow.metadata.positions.insert(
+            "canvas_edges".into(),
+            json!([{"source": "callback", "target": "resolve"}]),
+        );
+
+        assert!(has_resonate_resolve_downstream(&flow, "callback"));
+        assert!(!has_resonate_resolve_downstream(&flow, "other"));
+        assert!(!has_resonate_resolve_downstream(&flow, "missing"));
     }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {

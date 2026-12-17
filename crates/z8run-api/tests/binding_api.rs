@@ -79,6 +79,7 @@ subject_fields = ["record_id"]
     .unwrap();
     state.add_plugin_connectors(&[connector]);
     z8run_core::nodes::register_builtin_nodes(&state.engine).await;
+    state.register_resonate_node().await;
     (build_router(Arc::clone(&state)), pool, state)
 }
 

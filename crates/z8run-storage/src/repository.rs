@@ -644,6 +644,34 @@ pub trait FlowRepository: Send + Sync {
         next_fire_at: chrono::DateTime<chrono::Utc>,
         job: NewFlowJob,
     ) -> Result<bool, StorageError>;
+    /// Inserts an immutable workspace-scoped Resonate promise binding, or confirms an identical binding.
+    async fn bind_resonate_promise(
+        &self,
+        binding: ResonatePromiseBinding,
+    ) -> Result<bool, StorageError>;
+    /// Loads a promise binding only within its owning workspace.
+    async fn get_resonate_promise_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        promise_id: &str,
+    ) -> Result<Option<ResonatePromiseBinding>, StorageError>;
+    /// Reserves one settlement intent; identical state/value hashes are idempotent.
+    async fn reserve_resonate_settlement(
+        &self,
+        workspace_id: Uuid,
+        promise_id: &str,
+        state: &str,
+        result_hash: &str,
+    ) -> Result<(), StorageError>;
+    /// Atomically consumes a workspace-scoped callback nonce after signature verification.
+    async fn consume_resonate_callback_nonce(
+        &self,
+        workspace_id: Uuid,
+        nonce: &str,
+        expires_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError>;
+
     /// Run status (no event body) for a run of the workspace.
     async fn integration_run_status_in_workspace(
         &self,
@@ -710,6 +738,22 @@ pub struct FlowSchedule {
     pub snapshot: Flow,
     pub config: serde_json::Value,
     pub next_fire_at: chrono::DateTime<chrono::Utc>,
+}
+/// Durable association between a z8run execution and a Resonate promise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResonatePromiseBinding {
+    pub workspace_id: Uuid,
+    pub promise_id: String,
+    pub server_url: String,
+    /// Vault key name only; the credential value is never persisted here.
+    pub vault_key: String,
+    pub flow_id: Uuid,
+    pub parent_promise_id: Option<String>,
+    pub function: Option<String>,
+    pub group: Option<String>,
+    pub request_hash: Option<String>,
+    pub settlement_state: Option<String>,
+    pub settlement_hash: Option<String>,
 }
 
 /// Durable flow-job lifecycle.

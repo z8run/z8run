@@ -13,8 +13,8 @@ use z8run_storage::postgres::PgStorage;
 use z8run_storage::repository::{
     personal_workspace_id, ExecutionRepository, FlowJobState, FlowRepository, FlowSchedule,
     HookRoute, IntegrationKeyState, IntegrationReceiptOutcome, IntegrationRunState,
-    InviteAcceptOutcome, NewFlowJob, NewInvite, NewOpenApiSpec, UserRecord, UserRepository,
-    WorkspaceHookMatch, WorkspaceRepository, WorkspaceRole,
+    InviteAcceptOutcome, NewFlowJob, NewInvite, NewOpenApiSpec, ResonatePromiseBinding, UserRecord,
+    UserRepository, WorkspaceHookMatch, WorkspaceRepository, WorkspaceRole,
 };
 use z8run_storage::StorageError;
 
@@ -1871,4 +1871,76 @@ async fn openapi_spec_library_is_workspace_scoped() {
         })
         .await
         .is_ok());
+}
+#[tokio::test]
+async fn resonate_bindings_and_replay_nonces_are_workspace_scoped() {
+    let pg = pg_or_skip!();
+    let owner_id = owner(&pg).await;
+    let other_owner_id = owner(&pg).await;
+    let workspace_id = personal_workspace_id(owner_id);
+    let other_workspace = personal_workspace_id(other_owner_id);
+    let flow = Flow::new("Resonate storage");
+    pg.save_flow_in_workspace(workspace_id, &flow, Some(owner_id))
+        .await
+        .unwrap();
+    let promise_id = format!(
+        "z8/{workspace_id}/{}/{}/{}",
+        flow.id,
+        Uuid::now_v7(),
+        Uuid::now_v7()
+    );
+    let binding = ResonatePromiseBinding {
+        workspace_id,
+        promise_id: promise_id.clone(),
+        server_url: "http://resonate.example/".into(),
+        vault_key: "resonate-token".into(),
+        flow_id: flow.id,
+        parent_promise_id: None,
+        function: Some("approval".into()),
+        group: Some("workers".into()),
+        request_hash: Some("a".repeat(64)),
+        settlement_state: None,
+        settlement_hash: None,
+    };
+
+    assert!(pg.bind_resonate_promise(binding.clone()).await.unwrap());
+    assert!(!pg.bind_resonate_promise(binding.clone()).await.unwrap());
+    let mut changed = binding;
+    changed.request_hash = Some("b".repeat(64));
+    assert!(matches!(
+        pg.bind_resonate_promise(changed).await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(pg
+        .get_resonate_promise_in_workspace(other_workspace, &promise_id)
+        .await
+        .unwrap()
+        .is_none());
+
+    pg.reserve_resonate_settlement(workspace_id, &promise_id, "resolved", "result-hash")
+        .await
+        .unwrap();
+    pg.reserve_resonate_settlement(workspace_id, &promise_id, "resolved", "result-hash")
+        .await
+        .unwrap();
+    assert!(matches!(
+        pg.reserve_resonate_settlement(workspace_id, &promise_id, "rejected", "other-hash")
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+
+    let now = chrono::Utc::now();
+    let expires_at = now + chrono::Duration::seconds(300);
+    assert!(pg
+        .consume_resonate_callback_nonce(workspace_id, "nonce-1234567890ab", expires_at, now)
+        .await
+        .unwrap());
+    assert!(!pg
+        .consume_resonate_callback_nonce(workspace_id, "nonce-1234567890ab", expires_at, now)
+        .await
+        .unwrap());
+    assert!(pg
+        .consume_resonate_callback_nonce(other_workspace, "nonce-1234567890ab", expires_at, now)
+        .await
+        .unwrap());
 }

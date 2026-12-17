@@ -33,6 +33,13 @@ oidc:
   scopes: "" # extra space-separated scopes after "openid email"
   groupsClaim: "" # ID-token groups claim name (default "groups")
 
+resonate:
+  enabled: false
+  # Existing Secret containing RESONATE_STORAGE__POSTGRES__URL for a dedicated database role.
+  existingSecret: ""
+  # Existing Secret containing the public.pem key.
+  publicKeySecret: ""
+
 extraEnv: []
 
 persistence:
