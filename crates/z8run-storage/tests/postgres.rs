@@ -1662,7 +1662,15 @@ async fn openapi_spec_library_is_workspace_scoped() {
         Some(spec.clone())
     );
     let listed = pg.list_openapi_specs(workspace).await.unwrap();
-    assert_eq!(listed.as_slice(), std::slice::from_ref(&saved));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, saved.id);
+    assert_eq!(listed[0].name, saved.name);
+    assert_eq!(listed[0].title, saved.title);
+    assert_eq!(listed[0].spec_version, saved.spec_version);
+    assert_eq!(
+        listed[0].created_at.timestamp_micros(),
+        saved.created_at.timestamp_micros()
+    );
     assert!(pg
         .list_openapi_specs(other_workspace)
         .await
