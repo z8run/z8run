@@ -236,6 +236,25 @@ export const NODE_DEFINITIONS: NodeDefinition[] = [
     },
   },
   {
+    type: "duckle",
+    label: "Duckle Run",
+    category: "process",
+    icon: "Plug",
+    description: "Run an existing pipeline through Duckle's HTTP API",
+    inputs: [{ id: "input", name: "Input", type: "any" }],
+    outputs: [
+      { id: "output", name: "Output", type: "any" },
+      { id: "error", name: "Error", type: "any" },
+    ],
+    defaultConfig: {
+      serverUrl: "",
+      bearerToken: "",
+      file: "",
+      params: {},
+      timeoutMs: 30_000,
+    },
+  },
+  {
     type: "resonate",
     label: "Resonate",
     category: "process",

@@ -14,6 +14,7 @@ pub mod csv_node;
 pub mod database;
 pub mod debug;
 pub mod delay;
+pub mod duckle;
 pub mod embeddings;
 pub mod filter;
 pub mod function;
@@ -209,6 +210,9 @@ pub async fn register_builtin_nodes(engine: &FlowEngine) {
         .register_node_type(Arc::new(mapper::MapperNodeFactory) as Arc<dyn NodeExecutorFactory>)
         .await;
     // Integration nodes
+    engine
+        .register_node_type(Arc::new(duckle::DuckleNodeFactory) as Arc<dyn NodeExecutorFactory>)
+        .await;
     engine
         .register_node_type(Arc::new(mcp::McpNodeFactory) as Arc<dyn NodeExecutorFactory>)
         .await;

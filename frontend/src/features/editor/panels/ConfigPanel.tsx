@@ -24,6 +24,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { McpToolPicker } from "./McpToolPicker";
 import { NodeTestPanel } from "./NodeTestPanel";
 import { OpenApiOperationPicker } from "./OpenApiOperationPicker";
@@ -250,6 +251,90 @@ function renderRegistryField(
   }
 }
 
+function JsonObjectConfigField({
+  value,
+  onChange,
+  ariaLabel,
+  placeholder,
+  hint,
+}: {
+  value: unknown;
+  onChange: (value: unknown) => void;
+  ariaLabel: string;
+  placeholder?: string;
+  hint?: string;
+}) {
+  const objectValue =
+    typeof value === "object" && value !== null && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  const compactValue = JSON.stringify(objectValue);
+  const formattedValue = JSON.stringify(objectValue, null, 2);
+  const [draft, setDraft] = useState(formattedValue);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft((current) => {
+      try {
+        const parsed: unknown = JSON.parse(current);
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          JSON.stringify(parsed) === compactValue
+        ) {
+          return current;
+        }
+      } catch {
+        // Keep invalid local edits until the stored value changes.
+      }
+      return formattedValue;
+    });
+    setError(null);
+  }, [compactValue, formattedValue]);
+
+  const handleChange = (code: string) => {
+    setDraft(code);
+    try {
+      const parsed: unknown = code.trim() === "" ? {} : JSON.parse(code);
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
+        setError("Params must be a JSON object.");
+        return;
+      }
+      setError(null);
+      onChange(parsed);
+    } catch {
+      setError("Enter a valid JSON object.");
+    }
+  };
+
+  return (
+    <div className="space-y-1">
+      <CodeEditor
+        ariaLabel={ariaLabel}
+        code={draft}
+        language="json"
+        onCodeChange={handleChange}
+        onLanguageChange={() => {}}
+        minHeight="144px"
+        maxHeight="256px"
+        placeholder={placeholder}
+        availableLanguages={["json"]}
+      />
+      {hint && <p className="text-[10px] text-slate-500">{hint}</p>}
+      {error && (
+        <p role="alert" className="text-[10px] text-red-400">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** Render a smart config field based on key name and node type */
 function SmartConfigField({
   fieldKey,
@@ -309,9 +394,25 @@ function SmartConfigField({
           ? `Resonate ${humanizeKey(fieldKey).toLowerCase()}`
           : nodeType === "zen_decision"
             ? `ZEN decision ${humanizeKey(fieldKey).toLowerCase()}`
-            : nodeType === "webhook-trigger"
-              ? `Webhook ${humanizeKey(fieldKey).toLowerCase()}`
-              : undefined;
+            : nodeType === "duckle"
+              ? `Duckle ${humanizeKey(fieldKey).toLowerCase()}`
+              : nodeType === "webhook-trigger"
+                ? `Webhook ${humanizeKey(fieldKey).toLowerCase()}`
+                : undefined;
+
+  if (nodeType === "duckle" && fieldKey === "params") {
+    const descriptor = lookupField(nodeType, fieldKey);
+    return (
+      <JsonObjectConfigField
+        key={nodeId}
+        value={value}
+        onChange={onChange}
+        ariaLabel="Duckle params JSON"
+        placeholder={descriptor?.placeholder}
+        hint={descriptor?.hint}
+      />
+    );
+  }
 
   if (
     !COMPLEX_FIELDS.has(fieldKey) &&

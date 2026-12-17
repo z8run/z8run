@@ -112,6 +112,23 @@ describe("ZEN decision config form", () => {
   });
 });
 
+describe("Duckle config form", () => {
+  it("uses a vault-only bearer field and an object-valued JSON params editor", () => {
+    const markup = renderConfigPanel("duckle");
+
+    expect(markup).toContain("Server Url");
+    expect(markup).toContain("Bearer Token");
+    expect(markup).toContain("pipelines/orders_etl.json");
+    expect(markup).toContain("Params");
+    expect(markup).toContain("Values support {payload.path} templates.");
+    expect(markup).toContain(
+      'aria-label="Duckle bearer token: select from vault"',
+    );
+    expect(markup).toContain('aria-label="Duckle params JSON"');
+    expect(markup).not.toContain("Manual");
+  });
+});
+
 describe("replay-protected webhook auth form", () => {
   it("offers HMAC-SHA256 replay protection and explains its signed headers", () => {
     const markup = renderConfigPanel("webhook-trigger", {

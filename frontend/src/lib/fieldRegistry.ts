@@ -860,6 +860,40 @@ export const FIELD_REGISTRY: Record<FieldKey, FieldDescriptor> = {
     step: 1_000,
     unit: "ms",
   },
+  // ─── Duckle ─────────────────────────────────────────────────────
+  "duckle:serverUrl": {
+    type: "text",
+    placeholder: "https://duckle.internal",
+    mono: true,
+    hint: "Private or in-cluster servers require Z8_EGRESS_ALLOW.",
+  },
+  "duckle:bearerToken": {
+    type: "vault",
+    vaultOnly: true,
+    placeholder: "Duckle operator bearer token",
+    suggestedKeyName: "duckle-operator-token",
+  },
+  "duckle:file": {
+    type: "text",
+    placeholder: "pipelines/orders_etl.json",
+    mono: true,
+    hint: "Path to an existing pipeline in the Duckle workspace.",
+  },
+  "duckle:params": {
+    type: "code-editor",
+    language: "json",
+    rows: 8,
+    placeholder: "{}",
+    hint: "Values support {payload.path} templates.",
+  },
+  "duckle:timeoutMs": {
+    type: "number-unit",
+    defaultValue: 30_000,
+    min: 1,
+    max: 300_000,
+    step: 1_000,
+    unit: "ms",
+  },
   // ─── Resonate ───────────────────────────────────────────────────
   "resonate:action": {
     type: "select",

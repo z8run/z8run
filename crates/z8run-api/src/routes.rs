@@ -368,6 +368,11 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
                     }
                 }
             }
+            if node_type == "duckle" {
+                validate_duckle_node_config(
+                    data.get("config").unwrap_or(&serde_json::Value::Null),
+                )?;
+            }
             if node_type == "zen_decision" {
                 z8run_core::nodes::zen_decision::validate_zen_decision_config(
                     data.get("config").unwrap_or(&serde_json::Value::Null),
@@ -445,6 +450,21 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
     }
 
     validate_resonate_callback_origins(payload)?;
+    Ok(())
+}
+fn validate_duckle_node_config(config: &serde_json::Value) -> Result<(), ApiError> {
+    z8run_core::nodes::duckle::validate_duckle_config(config).map_err(ApiError::bad_request)?;
+    let bearer_token = config
+        .get("bearerToken")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if bearer_token.strip_prefix("vault:").is_none_or(|key| {
+        key.is_empty() || key.starts_with(crate::integrations::INTEGRATION_VAULT_PREFIX)
+    }) {
+        return Err(ApiError::bad_request(
+            "Duckle bearerToken must be a non-reserved workspace vault reference",
+        ));
+    }
     Ok(())
 }
 
@@ -1342,6 +1362,14 @@ pub(crate) async fn canvas_to_flow(
                 serde_json::Value::String(workspace_id.to_string()),
             );
             core_node = core_node.with_config(config);
+        } else if node_type_str == "duckle" {
+            let config = data
+                .get("config")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            validate_duckle_node_config(&config)?;
+            let resolved = resolve_vault_refs(config, workspace_id, vault).await?;
+            core_node = core_node.with_config(resolved);
         } else if node_type_str == "zen_decision" {
             let config = data
                 .get("config")
@@ -2643,6 +2671,7 @@ async fn import_flow(
         "database",
         "debug",
         "delay",
+        "duckle",
         "embeddings",
         "filter",
         "function",
@@ -2864,6 +2893,39 @@ mod tests {
         })))
         .is_err());
     }
+    #[test]
+    fn duckle_nodes_require_vault_auth_and_safe_pipeline_paths() {
+        let flow = |config| {
+            json!({
+                "canvas_nodes": [{
+                    "id": "duckle-node",
+                    "data": { "type": "duckle", "config": config }
+                }]
+            })
+        };
+        let config = json!({
+            "serverUrl": "https://duckle.internal",
+            "bearerToken": "vault:duckle-token",
+            "file": "pipelines/orders_etl.json",
+            "params": { "month": "{payload.month}" },
+            "timeoutMs": 30_000
+        });
+        assert!(validate_canvas(&flow(config.clone())).is_ok());
+
+        let mut invalid = config.clone();
+        invalid["bearerToken"] = json!("plain-token");
+        assert!(validate_canvas(&flow(invalid)).is_err());
+        let mut invalid = config.clone();
+        invalid["bearerToken"] = json!("vault:__integrations/connector/token");
+        assert!(validate_canvas(&flow(invalid)).is_err());
+        let mut invalid = config.clone();
+        invalid["file"] = json!("pipelines/../secrets.json");
+        assert!(validate_canvas(&flow(invalid)).is_err());
+        let mut invalid = config;
+        invalid["params"] = json!([]);
+        assert!(validate_canvas(&flow(invalid)).is_err());
+    }
+
     #[test]
     fn mcp_bearer_token_must_use_a_vault_reference() {
         let flow = |token: &str| {
