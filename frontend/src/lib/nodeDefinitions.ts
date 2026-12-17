@@ -260,6 +260,46 @@ export const NODE_DEFINITIONS: NodeDefinition[] = [
     },
   },
   {
+    type: "zen_decision",
+    label: "ZEN Decision",
+    category: "process",
+    icon: "Calculator",
+    description: "Evaluate a pinned GoRules JDM decision locally",
+    inputs: [{ id: "input", name: "Input", type: "any" }],
+    outputs: [
+      { id: "output", name: "Output", type: "any" },
+      { id: "error", name: "Error", type: "any" },
+    ],
+    defaultConfig: {
+      decision: `{
+  "contentType": "application/vnd.gorules.decision",
+  "nodes": [
+    {
+      "id": "4354dede-b4ed-4a57-9b80-45c1e33e2326",
+      "type": "inputNode",
+      "position": { "x": 90, "y": 200 },
+      "name": "request"
+    },
+    {
+      "id": "27e18970-f565-43eb-859e-568c9f53b7a8",
+      "type": "outputNode",
+      "position": { "x": 510, "y": 200 },
+      "name": "response"
+    }
+  ],
+  "edges": [
+    {
+      "id": "4c036317-bc39-4ad2-a825-adbfd4ca2df6",
+      "sourceId": "4354dede-b4ed-4a57-9b80-45c1e33e2326",
+      "type": "edge",
+      "targetId": "27e18970-f565-43eb-859e-568c9f53b7a8"
+    }
+  ]
+}`,
+      context: "",
+    },
+  },
+  {
     type: "script",
     label: "Script",
     category: "process",

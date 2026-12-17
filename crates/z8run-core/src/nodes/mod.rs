@@ -46,6 +46,7 @@ pub mod vector_store;
 pub mod webhook;
 pub mod webhook_trigger;
 pub mod whatsapp;
+pub mod zen_decision;
 
 use crate::engine::{FlowEngine, NodeExecutorFactory};
 use std::sync::Arc;
@@ -213,5 +214,10 @@ pub async fn register_builtin_nodes(engine: &FlowEngine) {
         .await;
     engine
         .register_node_type(Arc::new(openapi::OpenApiNodeFactory) as Arc<dyn NodeExecutorFactory>)
+        .await;
+    engine
+        .register_node_type(
+            Arc::new(zen_decision::ZenDecisionNodeFactory) as Arc<dyn NodeExecutorFactory>
+        )
         .await;
 }

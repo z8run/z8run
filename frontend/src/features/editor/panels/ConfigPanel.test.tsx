@@ -1,15 +1,31 @@
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
+// @vitest-environment happy-dom
 import { ConfigPanel } from "@/features/editor/panels/ConfigPanel";
-import {
-  NODE_DEFINITIONS,
-  createNodeData,
-} from "@/lib/nodeDefinitions";
+import { NODE_DEFINITIONS, createNodeData } from "@/lib/nodeDefinitions";
 import { useFlowStore } from "@/stores/flowStore";
 import { useUIStore } from "@/stores/uiStore";
 import type { Z8NodeData } from "@/types/flow";
 import type { Node } from "@xyflow/react";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const { refetchVaultKeys } = vi.hoisted(() => ({
+  refetchVaultKeys: async () => {},
+}));
+
+vi.mock("@/hooks/useVaultKeys", () => ({
+  useVaultKeys: () => ({
+    keys: [],
+    loading: false,
+    error: null,
+    refetch: refetchVaultKeys,
+    setError: () => {},
+  }),
+}));
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+});
 
 const initialFlowState = useFlowStore.getState();
 const initialUIState = useUIStore.getState();
@@ -17,6 +33,7 @@ const initialUIState = useUIStore.getState();
 afterEach(() => {
   useFlowStore.setState(initialFlowState, true);
   useUIStore.setState(initialUIState, true);
+  vi.unstubAllGlobals();
 });
 
 function renderConfigPanel(
@@ -40,7 +57,15 @@ function renderConfigPanel(
   useFlowStore.setState({ nodes: [node] });
   useUIStore.setState({ configPanelOpen: true, selectedNodeId: id });
 
-  return renderToStaticMarkup(createElement(ConfigPanel));
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    act(() => root.render(createElement(ConfigPanel)));
+    return container.innerHTML;
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+  }
 }
 
 describe("Resonate config form", () => {
@@ -52,7 +77,9 @@ describe("Resonate config form", () => {
     expect(markup).toContain("Function");
     expect(markup).toContain("Group");
     expect(markup).toContain("Args");
-    expect(markup).toContain('aria-label="Resonate bearer token"');
+    expect(markup).toContain(
+      'aria-label="Resonate bearer token: select from vault"',
+    );
     expect(markup).toContain("Select credential...");
     expect(markup).not.toContain("Manual");
     expect(markup).not.toContain("Promise Id");
@@ -73,6 +100,18 @@ describe("Resonate config form", () => {
   });
 });
 
+describe("ZEN decision config form", () => {
+  it("uses JSON editors for JDM and context with save validation guidance", () => {
+    const markup = renderConfigPanel("zen_decision");
+
+    expect(markup).toContain("Decision");
+    expect(markup).toContain("Context");
+    expect(markup).toContain("Validated with ZEN on save and execution");
+    expect(markup).toContain('aria-label="ZEN decision decision"');
+    expect(markup).toContain('aria-label="ZEN decision context"');
+  });
+});
+
 describe("replay-protected webhook auth form", () => {
   it("offers HMAC-SHA256 replay protection and explains its signed headers", () => {
     const markup = renderConfigPanel("webhook-trigger", {
@@ -87,6 +126,6 @@ describe("replay-protected webhook auth form", () => {
       "timestamp + newline + nonce + newline + raw body",
     );
     expect(markup).toContain("HMAC-SHA256 secret key");
-    expect(markup).toContain('aria-label="Webhook authentication token"');
+    expect(markup).toContain('aria-label="Webhook auth token"');
   });
 });

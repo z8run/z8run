@@ -368,6 +368,12 @@ fn validate_canvas(payload: &serde_json::Value) -> Result<(), ApiError> {
                     }
                 }
             }
+            if node_type == "zen_decision" {
+                z8run_core::nodes::zen_decision::validate_zen_decision_config(
+                    data.get("config").unwrap_or(&serde_json::Value::Null),
+                )
+                .map_err(ApiError::bad_request)?;
+            }
             if node_type == "script" {
                 validate_script_canvas_config(
                     data.get("config").unwrap_or(&serde_json::Value::Null),
@@ -1335,6 +1341,14 @@ pub(crate) async fn canvas_to_flow(
                 "__z8_workspace".into(),
                 serde_json::Value::String(workspace_id.to_string()),
             );
+            core_node = core_node.with_config(config);
+        } else if node_type_str == "zen_decision" {
+            let config = data
+                .get("config")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            z8run_core::nodes::zen_decision::validate_zen_decision_config(&config)
+                .map_err(ApiError::bad_request)?;
             core_node = core_node.with_config(config);
         } else if let Some(config) = data.get("config") {
             if node_type_str == "resonate" {
@@ -2658,6 +2672,7 @@ async fn import_flow(
         "webhook",
         "webhook-trigger",
         "whatsapp",
+        "zen_decision",
     ];
 
     validate_canvas(flow_data)?;
@@ -2817,6 +2832,37 @@ mod tests {
         let mut invalid = config;
         invalid["source"] = json!("x".repeat(64 * 1024 + 1));
         assert!(validate_canvas(&flow(invalid)).is_err());
+    }
+    #[test]
+    fn zen_decision_requires_valid_bounded_jdm_on_save() {
+        const VALID_JDM: &str = r#"{
+          "contentType": "application/vnd.gorules.decision",
+          "nodes": [
+            {"id":"4354dede-b4ed-4a57-9b80-45c1e33e2326","type":"inputNode","position":{"x":0,"y":0},"name":"request"},
+            {"id":"27e18970-f565-43eb-859e-568c9f53b7a8","type":"outputNode","position":{"x":1,"y":0},"name":"response"}
+          ],
+          "edges": [{"id":"4c036317-bc39-4ad2-a825-adbfd4ca2df6","sourceId":"4354dede-b4ed-4a57-9b80-45c1e33e2326","type":"edge","targetId":"27e18970-f565-43eb-859e-568c9f53b7a8"}]
+        }"#;
+        let flow = |config| {
+            json!({
+                "canvas_nodes": [{
+                    "id": "zen-node",
+                    "data": { "type": "zen_decision", "config": config }
+                }]
+            })
+        };
+
+        assert!(validate_canvas(&flow(json!({"decision": VALID_JDM}))).is_ok());
+        assert!(validate_canvas(&flow(json!({"decision": "{"}))).is_err());
+        assert!(validate_canvas(&flow(json!({
+            "decision": " ".repeat(256 * 1024 + 1)
+        })))
+        .is_err());
+        assert!(validate_canvas(&flow(json!({
+            "decision": VALID_JDM,
+            "context": "{"
+        })))
+        .is_err());
     }
     #[test]
     fn mcp_bearer_token_must_use_a_vault_reference() {
