@@ -428,6 +428,7 @@ async fn process_claimed_run(state: Arc<AppState>, worker_id: &str, run: Integra
             snapshot,
             trigger_node_id,
         }) => {
+            let job_id = Uuid::now_v7();
             let now = Utc::now();
             let next_poll_at = match crate::flow_jobs::checkpoint_next_poll_at(&checkpoint) {
                 Ok(next_poll_at) => next_poll_at,
@@ -439,7 +440,7 @@ async fn process_claimed_run(state: Arc<AppState>, worker_id: &str, run: Integra
             let checkpoint = match crate::flow_jobs::seal_checkpoint(
                 &state,
                 run.workspace_id,
-                run.run_id,
+                job_id,
                 &checkpoint,
             ) {
                 Ok(checkpoint) => checkpoint,
@@ -449,7 +450,7 @@ async fn process_claimed_run(state: Arc<AppState>, worker_id: &str, run: Integra
                 }
             };
             let continuation = NewFlowContinuation {
-                job_id: Uuid::now_v7(),
+                job_id,
                 trace_id: run.run_id,
                 workspace_id: run.workspace_id,
                 flow_id: run.flow_id,
